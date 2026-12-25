@@ -239,6 +239,25 @@ bool pause_resume_kstuff()
       sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdba850;
     break;
 
+  case 0x14000000:
+  case 0x14100000:
+  case 0x14200000:
+  case 0x14220000:
+  case 0x14230000:
+  case 0x14400000:
+  case 0x14420000:
+    // 14.00-14.23 and 14.40/14.42 share one kernel data layout: confirmed by
+    // ps5-payload-dev/sdk crt/kernel.c (case 0x14000000...0x14420000, same
+    // block). sysentvec/sysentvec_ps4 values below are the kstuff-ng
+    // DEF(sysentvec, 0xdeddb8) / DEF(sysentvec_ps4, 0xdedf48) entries from
+    // https://github.com/mja00/kstuff-ng/blob/main/src/core/offsets/14_42.h
+    // (same in 14_40.h), merged upstream in
+    // https://github.com/mja00/kstuff-ng/pull/20 and reported there as
+    // confirmed on real 14.40 hardware.
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdeddb8;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdedf48;
+    break;
+
   default:
     etaHEN_log("Unsupported firmware");
     return false;
