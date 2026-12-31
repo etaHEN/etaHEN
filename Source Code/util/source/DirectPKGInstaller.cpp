@@ -14,20 +14,24 @@ You should have received a copy of the GNU General Public License
 along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
+#include <memory>
 #include <string>
+#include "package_installer.hpp"
 #include <pthread.h>
 #include "error_translator.hpp"
+#include "pkg_types.h"
+#include <tiny-json.hpp>
 extern "C" {
 #include "common_utils.h"
 #include <dirent.h>
 #include <microhttpd.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/time.h>
 }
+#include <hen/platform.h>
 
-struct MHD_Daemon *httpd = NULL;
-int srvfd = -1;
-void notify(bool show_watermark, const char *text, ...);
-pthread_t pkg_installer_thread, pkg_installer_thread_v2;
+
 enum AppInstErrorCodes {
   SCE_APP_INSTALLER_ERROR_UNKNOWN = -2136801279,
   SCE_APP_INSTALLER_ERROR_NOSPACE,
@@ -114,228 +118,170 @@ int sceAppInstUtilGetContentIdFromPkg(const char *pkg_path, char *content_id,
                                       bool *is_app);
 }
 #define UNUSED(x) (void)x
-void call_func();
-int server_fd, new_socket = -1;
-struct sockaddr_in address;
-int addrlen = 0;
-atomic_bool is_running = false, is_running_v2 = false;
-// make a new thread for installl pkgs
-void *runDirectPKGInstaller(void *args) {
-  UNUSED(args);
-  json_t const *my_json = NULL;
-  const uint32_t MAX_TOKENS = 256;
-  json_t pool[MAX_TOKENS];
-  const char *url = NULL;
-  char json_str[0x255]; // Adjust the size based on your actual JSON content
-  bool first_run = true;
-  is_running = true;
 
-  PlayGoInfo arg3;
-  SceAppInstallPkgInfo pkg_info;
-  (void)memset(&arg3, 0, sizeof(arg3));
+static constexpr int kPortV1 = 9090;
+static constexpr int kPortV2 = 12800;
+static constexpr int kWaitMs = 500;
 
-  for (size_t i = 0; i < NUM_LANGUAGES; i++) {
-    strncpy(arg3.languages[i], "", sizeof(arg3.languages[i]) - 1);
+/* Every wait is short, so stopping never depends on waking a blocked thread. */
+struct InstallerServer {
+  pthread_t thread = {};
+  bool started = false; // guarded by g_servers_lock
+  atomic_bool stop = false;
+  int listener = -1;
+};
+static pthread_mutex_t g_servers_lock = PTHREAD_MUTEX_INITIALIZER;
+static InstallerServer g_v1, g_v2;
+
+/* Uploads are gigabytes: take them from the network and give them to the disk
+   in large pieces instead of a few KB at a time. */
+static constexpr size_t kUploadMemory = 4 * 1024 * 1024;
+static constexpr size_t kUploadStep = 1024 * 1024;
+static constexpr size_t kUploadFormBuffer = 256 * 1024;
+static constexpr size_t kUploadFileBuffer = 1024 * 1024;
+static constexpr int kUploadSocketBuffer = 1024 * 1024;
+
+static int open_listener(int port) {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  const int on = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+  /* Set before listen() so every connection starts with it. */
+  if (port == kPortV2 &&
+      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &kUploadSocketBuffer,
+                 sizeof(kUploadSocketBuffer)) != 0)
+    LOG_WARN("DPIv2: default receive buffer kept: %s", strerror(errno));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(port);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      listen(fd, 5) != 0) {
+    LOG_ERROR("DPI: cannot listen on TCP %d: %s", port, strerror(errno));
+    close(fd);
+    return -1;
   }
+  return fd;
+}
 
-  for (size_t i = 0; i < NUM_IDS; i++) {
-    strncpy(arg3.playgo_scenario_ids[i], "", sizeof(playgo_scenario_id_t) - 1);
-    strncpy(*arg3.content_ids, "", sizeof(content_id_t) - 1);
+/** The next client, or -1 once the server has to stop. */
+static int next_client(InstallerServer &server, struct sockaddr_in *addr) {
+  while (!server.stop) {
+    struct pollfd fd = {.fd = server.listener, .events = POLLIN, .revents = 0};
+    const int ready = poll(&fd, 1, kWaitMs);
+    if (ready == 0 || (ready < 0 && errno == EINTR))
+      continue;
+    socklen_t size = sizeof(*addr);
+    const int client =
+        ready > 0 ? accept(server.listener, (struct sockaddr *)addr, &size) : -1;
+    if (client >= 0)
+      return client;
+    usleep(kWaitMs * 1000);
   }
+  return -1;
+}
 
-  while (is_running) {
-    // Endlessly wait for a URL
-    if (!first_run)
-      notify(true, "DPI: Waiting for Requests...");
+static int install_package(MetaInfo *meta) {
+  /* Too large for the small stacks these requests run on. */
+  auto playgo = std::make_unique<PlayGoInfo>();
+  SceAppInstallPkgInfo pkg_info = {};
+  return sceAppInstUtilInstallByPackage(meta, &pkg_info, playgo.get());
+}
 
-    first_run = false;
+static void handle_v1_client(int client) {
+  char buffer[4096] = {0};
+  const ssize_t size = recv(client, buffer, sizeof(buffer) - 1, 0);
+  if (size <= 0)
+    return;
 
-    if ((new_socket = accept(server_fd, (struct sockaddr *)&address,
-                             (socklen_t *)&addrlen)) < 0) {
-      if (errno == 0xA3) {
-        break;
-      }
-      notify(true, "DPI: Failed to accept socket address %s", strerror(errno));
-      continue; // If accept fails, try again
-    }
-    char buffer[1024] = {0};
-    long valread = read(new_socket, buffer, 1024);
-    if (valread > 0) {
-      my_json = json_create(buffer, pool, MAX_TOKENS);
-      if (!my_json) {
-        etaHEN_log("Error parsing JSON");
-        notify(true, "Error parsing JSON");
-        continue;
-      }
-
-      if ((url = json_getPropertyValue(my_json, "url")) == NULL) {
-        notify(true, "DPI: URL not found in JSON");
-        continue;
-      }
-
-      etaHEN_log("DPI: URL Received: %s", url);
-
-      const char* content_name = json_getPropertyValue(my_json, "content_name");
-      if (content_name) etaHEN_log("DPI: content_name: %s", content_name);
-
-      const char* content_id = json_getPropertyValue(my_json, "content_id");
-      if (content_id) etaHEN_log("DPI: content_id: %s", content_id);
-      
-      const char* playgo_scenario_id = json_getPropertyValue(my_json, "playgo_scenario_id");
-      if (playgo_scenario_id) etaHEN_log("DPI: playgo_scenario_id: %s", playgo_scenario_id);
-      
-      const char* ex_uri = json_getPropertyValue(my_json, "ex_uri");
-      if (ex_uri) etaHEN_log("DPI: ex_uri: %s", ex_uri);
-      
-      const char* icon_url = json_getPropertyValue(my_json, "icon_url");
-      if (icon_url) etaHEN_log("DPI: icon_url: %s", icon_url);
-
-      MetaInfo arg1 = {.uri = url,
-                       .ex_uri = ex_uri ? ex_uri : "",
-                       .playgo_scenario_id = playgo_scenario_id ? playgo_scenario_id : "",
-                       .content_id = content_id ? content_id : "",
-                       .content_name = content_name ? content_name : "etaHEN DPI",
-                       .icon_url = icon_url ? icon_url : ""};
-
-      int num = sceAppInstUtilInstallByPackage(&arg1, &pkg_info, &arg3);
-      if (num == 0) {
-        notify(true, "DPI: Download and Install console Task initiated");
-      } else {
-        notify(true, "DPI: Install failed with error code %d", num);
-      }
-
-      snprintf(json_str, sizeof(json_str), "{\"res\":\"%d\"}", num);
-      etaHEN_log("DPI: Sending response: %s", json_str);
-      send(new_socket, json_str, strlen(json_str), MSG_NOSIGNAL);
-      #if 0
-      SceAppInstallStatusInstalled status;
-      float prog = 0;
-      while (strcmp(status.status, "playable") != 0) {
-        sceAppInstUtilGetInstallStatus(pkg_info.content_id, &status);
-        if (status.total_size != 0) {
-          prog = ((float)status.downloaded_size / status.total_size) *
-                 100.0f; // Cast to float and multiply by 100 for percentage
-        }
-
-        etaHEN_log("DPI: content_id %s, Status: %s | error: %d | progress %.2f%% (%llu/%llu)",
-                   pkg_info.content_id,status.status, status.error_info.error_code, prog,
-                   status.downloaded_size, status.total_size);
-      }
-      #endif
-    } else {
-      notify(true, "DPI: No data received, or connection closed by client.");
-    }
-
-    close(new_socket); // Close the connection and wait for the next one
+  json_t pool[64];
+  json_t const *root = json_create(buffer, pool, 64);
+  const char *url = root ? json_getPropertyValue(root, "url") : NULL;
+  if (!url || !url[0]) {
+    hen_notify(true, "DPI: the request does not contain a URL");
+    return;
   }
+  etaHEN_log("DPI: URL Received: %s", url);
 
-  close(server_fd);
-  is_running = false;
-  pthread_exit(NULL);
+  const char* content_name = json_getPropertyValue(root, "content_name");
+  if (content_name) etaHEN_log("DPI: content_name: %s", content_name);
 
+  const char* content_id = json_getPropertyValue(root, "content_id");
+  if (content_id) etaHEN_log("DPI: content_id: %s", content_id);
+
+  const char* playgo_scenario_id = json_getPropertyValue(root, "playgo_scenario_id");
+  if (playgo_scenario_id) etaHEN_log("DPI: playgo_scenario_id: %s", playgo_scenario_id);
+
+  const char* ex_uri = json_getPropertyValue(root, "ex_uri");
+  if (ex_uri) etaHEN_log("DPI: ex_uri: %s", ex_uri);
+
+  const char* icon_url = json_getPropertyValue(root, "icon_url");
+  if (icon_url) etaHEN_log("DPI: icon_url: %s", icon_url);
+
+  MetaInfo meta = {.uri = url,
+                   .ex_uri = ex_uri ? ex_uri : "",
+                   .playgo_scenario_id = playgo_scenario_id ? playgo_scenario_id : "",
+                   .content_id = content_id ? content_id : "",
+                   .content_name = content_name ? content_name : "etaHEN DPI",
+                   .icon_url = icon_url ? icon_url : ""};
+  const int num = install_package(&meta);
+  if (num == 0)
+    hen_notify(true, "DPI: Download and Install console Task initiated");
+  else
+    hen_notify(true, "DPI: Install failed with error code %d", num);
+
+  char reply[64];
+  snprintf(reply, sizeof(reply), "{\"res\":\"%d\"}", num);
+  send(client, reply, strlen(reply), MSG_NOSIGNAL);
+}
+
+static void *run_v1(void *) {
+  struct sockaddr_in addr;
+  for (int client; (client = next_client(g_v1, &addr)) >= 0;) {
+    struct timeval timeout = {};
+    timeout.tv_sec = 5;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    handle_v1_client(client);
+    close(client);
+  }
   return NULL;
 }
 
-void shutdownDirectPKGInstaller(bool is_v2) {
-  if (!is_v2 && !is_running) {
-    etaHEN_log("DPI: DirectPKGInstaller is not running");
-    return;
-  }
-  if (is_v2 && !is_running_v2) {
-    etaHEN_log("DPI: DirectPKGInstallerV2 is not running");
-    return;
-  }
+/* pkg-zone.com's PS5 build of the Homebrew Store (NPXS39041). The console's own
+ * installer downloads it, so progress shows in the system download list. */
+bool install_homebrew_store() {
+  static constexpr const char *kStoreUrl =
+      "https://pkg-zone.com/update/Store-R2-PS5.pkg";
 
-  is_v2 ? is_running_v2 = false : is_running = false;
-
-  // Wake up the runDirectPKGInstaller thread if it's blocked on accept
-  if (is_v2) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock != -1) {
-      struct sockaddr_in addr;
-      addr.sin_family = AF_INET;
-      addr.sin_port = htons(12800);
-      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      connect(sock, (struct sockaddr *)&addr, sizeof(addr));
-      close(sock);
-    }
-    pthread_join(pkg_installer_thread_v2, NULL);
-    return;
-  }
-
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock != -1) {
-    struct sockaddr_in addr;
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(9090);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    connect(sock, (struct sockaddr *)&addr, sizeof(addr));
-    close(sock);
-  }
-  pthread_join(pkg_installer_thread, NULL);
-}
-void *DPI_v2(void *args);
-bool startDirectPKGInstaller(bool is_v2) {
-  if (!is_v2 && is_running) {
-    etaHEN_log("DPI: DirectPKGInstaller is already running");
-    return true;
-  }
-  if (is_v2 && is_running_v2) {
-    etaHEN_log("DPI: DirectPKGInstallerV2 is already running");
-    return true;
-  }
-
-  int rv = sceAppInstUtilInitialize();
-  if (rv != 0) {
-    notify(true, "DPI 3: Failed to initialize libSceAppInstUtil.sprx");
+  int ret = sceAppInstUtilInitialize();
+  if (ret != 0) {
+    LOG_ERROR("[Store] sceAppInstUtilInitialize failed: 0x%X", ret);
+    hen_notify(true, "Unable to start the PKG installer (error: 0x%X)", ret);
     return false;
   }
 
-  if (is_v2) {
-    if (pthread_create(&pkg_installer_thread_v2, NULL, DPI_v2, NULL) != 0) {
-      notify(true, "Failed to create runDirectPKGInstaller thread");
-      return false;
-    }
-    return true;
-  }
-  int opt = 1;
-  addrlen = sizeof(address);
-  const int PORT = 9090;
+  MetaInfo meta = {.uri = kStoreUrl,
+                   .ex_uri = "",
+                   .playgo_scenario_id = "",
+                   .content_id = "",
+                   .content_name = "The Homebrew Store",
+                   .icon_url = ""};
+  SceAppInstallPkgInfo pkg_info = {};
+  auto playgo = std::make_unique<PlayGoInfo>();
 
-  // Creating socket file descriptor
-  if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
-    notify(true, "DPI 4: Failed to create socket file descriptor %s",
-           strerror(errno));
+  ret = sceAppInstUtilInstallByPackage(&meta, &pkg_info, playgo.get());
+  if (ret != 0) {
+    LOG_ERROR("[Store] install request failed: 0x%X", ret);
+    hen_notify(true,
+               "Unable to download the Homebrew Store (error: 0x%X)\n"
+               "Check your internet connection and try again",
+               ret);
     return false;
   }
-
-  // Forcefully attaching socket to the port 8080
-  if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))) {
-    notify(true, "DPI 5: Failed to set socket options %s", strerror(errno));
-    return false;
-  }
-  setsockopt(server_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = INADDR_ANY;
-  address.sin_port = htons(PORT);
-
-  // Forcefully attaching socket to the port 8080
-  if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
-    notify(true, "DPI 6: Failed to bind socket to port %s", strerror(errno));
-    return false;
-  }
-  if (listen(server_fd, 3) < 0) {
-    notify(true, "DPI 7: Failed to listen on socket %s", strerror(errno));
-    return false;
-  }
-
-  if (pthread_create(&pkg_installer_thread, NULL, runDirectPKGInstaller,
-                     NULL) != 0) {
-    notify(true, "Failed to create runDirectPKGInstaller thread");
-    return false;
-  }
-
+  LOG_INFO("[Store] download started: %s", kStoreUrl);
+  hen_notify(true, "The Homebrew Store is now downloading");
   return true;
 }
 
@@ -441,16 +387,17 @@ static enum MHD_Result post_iterator(void* cls, enum MHD_ValueKind kind,
     }
 
     if (strcmp(key, "file") == 0) {
-        static int temp_id = 0;
-        char temp_path[256];
-        snprintf(temp_path, sizeof(temp_path), "/user/data/tmp/upload_%d_%lu.pkg",
-            temp_id++, (unsigned long)time(NULL));
-
         if (!req->temp_file) {
+            static int temp_id = 0;
+            char temp_path[256];
+            snprintf(temp_path, sizeof(temp_path), "/user/data/tmp/upload_%d_%lu.pkg",
+                temp_id++, (unsigned long)time(NULL));
             req->temp_file = fopen(temp_path, "wb");
             if (!req->temp_file) {
                 return MHD_NO;
             }
+
+            setvbuf(req->temp_file, NULL, _IOFBF, kUploadFileBuffer);
 
             data->val = (uint8_t*)strdup(temp_path);
             data->len = strlen(temp_path);
@@ -460,7 +407,8 @@ static enum MHD_Result post_iterator(void* cls, enum MHD_ValueKind kind,
                 req->orig_filename = strdup(filename);
             }
         }
-        else {
+        else if (off != req->offset) {
+            /* Only when out of order: every seek writes out the buffer. */
             if (fseek(req->temp_file, off, SEEK_SET) != 0) {
                 fclose(req->temp_file);
                 req->temp_file = 0;
@@ -474,7 +422,7 @@ static enum MHD_Result post_iterator(void* cls, enum MHD_ValueKind kind,
             req->temp_file = 0;
             return MHD_NO;
         }
-        req->offset += size;
+        req->offset = off + size;
     }
     else {
         if (!data->val) {
@@ -665,7 +613,7 @@ static enum MHD_Result handle_file_download(struct MHD_Connection* conn,
         conn, MHD_HEADER_KIND, MHD_HTTP_HEADER_RANGE);
 
     uint64_t start = 0;
-    uint64_t end = st.st_size - 1;
+    uint64_t end = st.st_size > 0 ? st.st_size - 1 : 0;
     uint64_t content_length = st.st_size;
     unsigned int status_code = MHD_HTTP_OK;
 
@@ -700,40 +648,17 @@ static enum MHD_Result handle_file_download(struct MHD_Connection* conn,
             content_length = end - start + 1;
             status_code = MHD_HTTP_PARTIAL_CONTENT;
 
-            fseek(fp, start, SEEK_SET);
         }
     }
 
-    // Allocate buffer and read file content
-    void* file_data = malloc(content_length);
-    if (!file_data) {
-        fclose(fp);
-        const char* error_msg = "Memory allocation failed";
-        response = MHD_create_response_from_buffer(
-            strlen(error_msg), (void*)error_msg, MHD_RESPMEM_PERSISTENT);
-        ret = MHD_queue_response(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, response);
-        MHD_destroy_response(response);
-        return ret;
-    }
-
-    size_t bytes_read = fread(file_data, 1, content_length, fp);
+    // Streamed from disk: packages are far larger than the free memory.
     fclose(fp);
-
-    if (bytes_read != content_length) {
-        free(file_data);
-        const char* error_msg = "Error reading file";
-        response = MHD_create_response_from_buffer(
-            strlen(error_msg), (void*)error_msg, MHD_RESPMEM_PERSISTENT);
-        ret = MHD_queue_response(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, response);
-        MHD_destroy_response(response);
-        return ret;
-    }
-
-    response = MHD_create_response_from_buffer(content_length, file_data,
-        MHD_RESPMEM_MUST_FREE);
-
+    const int fd = open(file_path, O_RDONLY);
+    if (fd < 0)
+        return MHD_NO;
+    response = MHD_create_response_from_fd_at_offset64(content_length, fd, start);
     if (!response) {
-        free(file_data);
+        close(fd);
         return MHD_NO;
     }
 
@@ -775,7 +700,8 @@ static enum MHD_Result handle_file_download(struct MHD_Connection* conn,
             content_range);
     }
 
-    ret = queue_response(conn, status_code, response);
+    // No CORS header: other websites must not be able to read console files.
+    ret = MHD_queue_response(conn, status_code, response);
     MHD_destroy_response(response);
 
     return ret;
@@ -789,19 +715,6 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
     void** con_cls) {
     post_request_t* req = (post_request_t*)*con_cls;
     enum MHD_Result ret = MHD_NO;
-
-    PlayGoInfo arg3;
-    SceAppInstallPkgInfo pkg_info;
-    memset(&arg3, 0, sizeof(arg3));
-
-    for (size_t i = 0; i < NUM_LANGUAGES; i++) {
-        strncpy(arg3.languages[i], "", sizeof(arg3.languages[i]) - 1);
-    }
-
-    for (size_t i = 0; i < NUM_IDS; i++) {
-        strncpy(arg3.playgo_scenario_ids[i], "", sizeof(playgo_scenario_id_t) - 1);
-        strncpy(*arg3.content_ids, "", sizeof(content_id_t) - 1);
-    }
 
     if (!strcmp(method, MHD_HTTP_METHOD_POST) && !strcmp(url, "/cleartmp")) {
         return handle_clear_tmp(conn);
@@ -1138,9 +1051,15 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
     }
 
     if (!req) {
-        *con_cls = malloc(sizeof(post_request_t));
-        req = (post_request_t*)*con_cls;
-        req->pp = MHD_create_post_processor(conn, 0x1000, &post_iterator, req);
+        req = (post_request_t*)malloc(sizeof(post_request_t));
+        if (!req)
+            return MHD_NO;
+        req->pp = MHD_create_post_processor(conn, kUploadFormBuffer, &post_iterator, req);
+        if (!req->pp) { // not a form
+            free(req);
+            return MHD_NO;
+        }
+        *con_cls = req;
         req->data = NULL;
         req->temp_file = NULL;
         req->offset = 0;
@@ -1201,13 +1120,13 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
             arg1.uri = url_value;
             applyMetaInfo();
 
-            install_result = sceAppInstUtilInstallByPackage(&arg1, &pkg_info, &arg3);
+            install_result = install_package(&arg1);
 
             if (install_result == 0) {
                 snprintf(response_buffer, sizeof(response_buffer),
                     "SUCCESS: Direct install console Task started for URL: %s",
                     url_value);
-                notify(true, "DPI: Direct install console Task started for %s",
+                hen_notify(true, "DPI: Direct install console Task started for %s",
                     url_value);
             }
             else {
@@ -1218,7 +1137,7 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
                     "URL: %s",
                     error_message.c_str(), install_result, install_result,
                     url_value);
-                notify(true, "DPI: Install failed with error %s, code %d (0x%X)",
+                hen_notify(true, "DPI: Install failed with error %s, code %d (0x%X)",
                     error_message.c_str(), install_result, install_result);
             }
         }
@@ -1227,14 +1146,16 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
             if (file_data && file_data->len > 0) {
                 char* temp_path = (char*)file_data->val;
 
+                /* Closing writes the last piece, so a full disk can show up here. */
+                bool saved = true;
                 if (req->temp_file) {
-                    fclose(req->temp_file);
+                    saved = fclose(req->temp_file) == 0;
                     req->temp_file = 0;
                 }
 
                 arg1.uri = temp_path;
-                std::string tempstr =
-                    std::string("etaHEN DPIv2 | " + std::string(req->orig_filename));
+                const std::string tempstr = std::string("etaHEN DPIv2 | ") +
+                    (req->orig_filename ? req->orig_filename : "");
                 arg1.content_name =
                     req->orig_filename ? tempstr.c_str() : "etaHEN DPIv2";
 
@@ -1243,17 +1164,23 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
                 const char* display_filename =
                     req->orig_filename ? req->orig_filename : temp_path;
 
-                install_result =
-                    sceAppInstUtilInstallByPackage(&arg1, &pkg_info, &arg3);
+                install_result = saved ? install_package(&arg1) : -1;
 
-                if (install_result == 0) {
+                if (!saved) {
+                    unlink(temp_path);
+                    snprintf(response_buffer, sizeof(response_buffer),
+                        "FAILED: could not save %s, is the storage full?",
+                        display_filename);
+                    hen_notify(true, "DPI: The uploaded PKG could not be saved");
+                }
+                else if (install_result == 0) {
                     char size_str[50];
                     format_file_size(size_str, sizeof(size_str), req->offset);
 
                     snprintf(response_buffer, sizeof(response_buffer),
                         "SUCCESS: PKG installation started from file: %s (size: %s)",
                         display_filename, size_str);
-                    notify(true, "DPI: Installation started for uploaded PKG");
+                    hen_notify(true, "DPI: Installation started for uploaded PKG");
                 }
                 else {
                     std::string error_message =
@@ -1263,7 +1190,7 @@ static enum MHD_Result dpiv2_on_request(void* cls, struct MHD_Connection* conn,
                         "file: %s",
                         error_message.c_str(), install_result, install_result,
                         display_filename);
-                    notify(true, "DPI: Install failed with error %s, code %d",
+                    hen_notify(true, "DPI: Install failed with error %s, code %d",
                         error_message.c_str(), install_result);
                 }
             }
@@ -1312,120 +1239,70 @@ static void dpiv2_on_completed(void* cls, struct MHD_Connection* connection,
     free(req);
 }
 
-int DPIv2_listen(int port) {
-    struct sockaddr_in server_addr;
-    struct sockaddr_in client_addr;
-    char ip[INET_ADDRSTRLEN];
-    struct ifaddrs* ifaddr;
-    int ifaddr_wait = 1;
-    socklen_t addr_len;
-    int connfd;
-
-    if (getifaddrs(&ifaddr) == -1) {
-        etaHEN_log("getifaddrs");
-        return -1;
-    }
-
-    signal(SIGPIPE, SIG_IGN);
-
-    for (struct ifaddrs* ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == NULL) {
-            continue;
-        }
-
-        if (ifa->ifa_addr->sa_family != AF_INET) {
-            continue;
-        }
-
-        if (!strncmp("lo", ifa->ifa_name, 2)) {
-            continue;
-        }
-
-        struct sockaddr_in* in = (struct sockaddr_in*)ifa->ifa_addr;
-        inet_ntop(AF_INET, &(in->sin_addr), ip, sizeof(ip));
-
-        if (!strncmp("0.", ip, 2)) {
-            continue;
-        }
-
-        etaHEN_log("Serving on http://%s:%d (%s)", ip, port, ifa->ifa_name);
-        ifaddr_wait = 0;
-    }
-
-    freeifaddrs(ifaddr);
-
-    if (ifaddr_wait) {
-        return 0;
-    }
-
-    if ((srvfd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
-        notify(true, "DPIv2 error: socket | %s", strerror(errno));
-        return -1;
-    }
-    int opt = 1;
-    if (setsockopt(srvfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(int)) < 0) {
-        notify(true, "DPIv2 error: setsockopt | %s", strerror(errno));
-        close(srvfd);
-        return -1;
-    }
-
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    server_addr.sin_port = htons(port);
-
-    if (bind(srvfd, (struct sockaddr*)&server_addr, sizeof(server_addr)) != 0) {
-        notify(true, "DPIv2 error: bind | %s", strerror(errno));
-        close(srvfd);
-        return -1;
-    }
-
-    if (listen(srvfd, 5) != 0) {
-        notify(true, "DPIv2 error: listen | %s", strerror(errno));
-        close(srvfd);
-        return -1;
-    }
-
-    if (!(httpd = MHD_start_daemon(MHD_USE_THREAD_PER_CONNECTION | MHD_USE_ITC |
-        MHD_USE_NO_LISTEN_SOCKET | MHD_USE_DEBUG |
-        MHD_USE_INTERNAL_POLLING_THREAD,
-        0, NULL, NULL, &dpiv2_on_request, NULL,
-        MHD_OPTION_NOTIFY_COMPLETED,
-        &dpiv2_on_completed, NULL, MHD_OPTION_END))) {
-        notify(true, "DPIv2 error: MHD_start_daemon code: %d", httpd);
-        close(srvfd);
-        return -1;
-    }
-
-    while (is_running_v2) {
-        addr_len = sizeof(client_addr);
-        if ((connfd = accept(srvfd, (struct sockaddr*)&client_addr, &addr_len)) <
-            0) {
-            perror("accept");
-            break;
-        }
-
-        if (MHD_add_connection(httpd, connfd, (struct sockaddr*)&client_addr,
-            addr_len) != MHD_YES) {
-            etaHEN_log("error: MHD_add_connection");
-            break;
-        }
-    }
-
-    MHD_stop_daemon(httpd);
-
-    return close(srvfd);
+static void *run_v2(void *) {
+  struct MHD_Daemon *httpd = MHD_start_daemon(
+      MHD_USE_THREAD_PER_CONNECTION | MHD_USE_ITC | MHD_USE_NO_LISTEN_SOCKET |
+          MHD_USE_DEBUG | MHD_USE_INTERNAL_POLLING_THREAD,
+      0, NULL, NULL, &dpiv2_on_request, NULL, MHD_OPTION_NOTIFY_COMPLETED,
+      &dpiv2_on_completed, NULL, MHD_OPTION_CONNECTION_MEMORY_LIMIT,
+      kUploadMemory, MHD_OPTION_CONNECTION_MEMORY_INCREMENT, kUploadStep,
+      MHD_OPTION_END);
+  if (!httpd) {
+    LOG_ERROR("DPIv2: MHD_start_daemon failed");
+    hen_notify(true, "DPIv2: the web server could not start");
+    return NULL;
+  }
+  struct sockaddr_in addr;
+  for (int client; (client = next_client(g_v2, &addr)) >= 0;) {
+    /* Takes over the socket, and closes it on failure too. */
+    if (MHD_add_connection(httpd, client, (struct sockaddr *)&addr,
+                           sizeof(addr)) != MHD_YES)
+      LOG_WARN("DPIv2: connection refused");
+  }
+  MHD_stop_daemon(httpd);
+  return NULL;
 }
 
-void* DPI_v2(void* args) {
-    (void)args;
-    is_running_v2 = true;
-    mkdir("/user/data/", 0777);
-    mkdir("/user/data/tmp/", 0777);
-    while (is_running_v2) {
-        DPIv2_listen(12800);
+bool package_installer_start(bool is_v2) {
+  InstallerServer &server = is_v2 ? g_v2 : g_v1;
+  const int port = is_v2 ? kPortV2 : kPortV1;
+
+  pthread_mutex_lock(&g_servers_lock);
+  bool ok = server.started;
+  if (!ok) {
+    const int rv = sceAppInstUtilInitialize();
+    if (rv != 0) {
+      LOG_ERROR("DPI: sceAppInstUtilInitialize failed: 0x%X", rv);
+    } else if ((server.listener = open_listener(port)) >= 0) {
+      if (is_v2) {
+        signal(SIGPIPE, SIG_IGN);
+        mkdir("/user/data/tmp/", 0777);
+      }
+      server.stop = false;
+      ok = pthread_create(&server.thread, NULL, is_v2 ? run_v2 : run_v1,
+                          NULL) == 0;
+      if (!ok) {
+        close(server.listener);
+        server.listener = -1;
+      }
     }
-    is_running_v2 = false;
-    pthread_exit(NULL);
-    return NULL;
+    server.started = ok;
+    if (ok)
+      LOG_INFO("DPI: listening on TCP %d", port);
+  }
+  pthread_mutex_unlock(&g_servers_lock);
+  return ok;
+}
+
+void package_installer_stop(bool is_v2) {
+  InstallerServer &server = is_v2 ? g_v2 : g_v1;
+  pthread_mutex_lock(&g_servers_lock);
+  if (server.started) {
+    server.stop = true;
+    pthread_join(server.thread, NULL);
+    close(server.listener);
+    server.listener = -1;
+    server.started = false;
+  }
+  pthread_mutex_unlock(&g_servers_lock);
 }

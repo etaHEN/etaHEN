@@ -1,16 +1,46 @@
 # etaHEN - AIO Homebrew enabler
 
+**Current version: 3.0 Beta**
+
 ![etaHEN](https://github.com/LightningMods/etaHEN/blob/main/etaHEN-Icon.jpg)
+
+> ⚠️ **3.0 is a beta. Back up your save data first, and do not use Rest Mode.** On firmware 14.42 the console can crash and restart when waking up, and similar reports on 14.xx mention storage repairs and data loss. Turn off automatic Rest Mode and use a full shutdown instead.
+
+## Supported firmware
+- The built-in kstuff is for firmware **14.00 to 14.42** only
+- 3.0 Beta has been tested on one console running **14.42**; other versions are untested
+- On firmware 13.60 and below, the built-in kstuff is skipped. Stay on 2.5B, or place a compatible kstuff at `/data/etaHEN/kstuff.elf`
+
+## How to load
+1. Restart the console and run your exploit with [John Tornblom's elfldr](https://github.com/ps5-payload-dev/elfldr) on port 9021 (required)
+2. Send the etaHEN payload to port 9021 once. It loads the built-in kstuff by itself, or skips it if kstuff is already running
+3. Wait for the etaHEN welcome message before opening the toolbox
+
+If a kstuff file stops etaHEN from loading, put an empty file named `no_kstuff` in the root of a USB drive, plug it in and load etaHEN again to skip kstuff.
+
+## Reporting problems
+Use "Submit a Problem or Feedback" on the main page of the toolbox. It sends your message to the etaHEN team on PKG-Zone, with the etaHEN logs, your etaHEN settings (`config.ini` and `shellui.ini`) and your firmware version.
+
+If the toolbox does not open, use [GitHub issues](https://github.com/etaHEN/etaHEN/issues) and attach `etaHEN.log`, `etaHEN_util_daemon.log` and `etaHEN_poweroff.log` from `/data/etaHEN`.
 
 ## 🚀 **Support the Project**
 
 If you find this project useful and would like to support its continued development, consider buying me a coffee!
-[![GitHub Sponsers](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://github.com/sponsors/LightningMods)
+[![GitHub Sponsers](https://ko-fi.com/img/githubbutton_sm.svg)](https://github.com/sponsors/LightningMods)
 
 ## Building from Source
 
-The Source code is provided in the Source code folder under GPLv3 with all the necessary files to build it as required under GPLv3 
-However I will not be providing instructions on how to build it since any dev should know how to use cmake 
+The source code is in the `Source Code` folder under GPLv3, with the files needed to build it as required under GPLv3.
+
+You need Linux (or WSL), clang, CMake, Ninja, Python 3, `lzma` or `xz`, and a [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) that supports your firmware. Older SDK builds crash on 14.42.
+
+```bash
+cd "Source Code"
+export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
+bash scripts/build.sh --release
+```
+
+The script downloads kstuff-ng-p2k 1.06.4 and checks it. The finished payload is `build/bin/etaHEN.elf`.
 
 ## Official PS5 exploit website 
 - https://tinyurl.com/PS5IPV6 (requires you to manually send the payload but has the best stability)
@@ -49,102 +79,112 @@ Payload: C:\path\to\example.elf
 IP: 192.168.xxx.xxx
 Port: XXXX
 ```
-- Common Ports: SB elfldr 9021, exploit elfldr 9020
+- Send etaHEN to port 9021. Port 9020 is used by etaHEN's own elfldr once it is running
 
 ## Features
  - ★ etaHEN toolbox (debug settings replacement)
- - Custom etaHEN [Plugins](https://github.com/LightningMods/etaHEN-SDK/tree/main/Plugin_samples)
+ - etaHEN button on the home screen
+ - Notifications in 14 languages, following the console's language
+ - Built-in [kstuff-ng-p2k 1.06.4](https://github.com/Pharaoh2k/kstuff-ng-p2k), a community build of [Kstuff-NG](https://github.com/EchoStretch/kstuff-ng), for fself and fpkg support, including encrypted PS5 packages
  - [Toolbox] Install the Homebrew Store on the console
- - [Toolbox] ★Rest Mode Options
- - [Toolbox] Remote Play Menu
- - [Toolbox] Plugin / Payload ELF Menu with auto start options
- - [Toolbox] External HDD Menu
- - [Toolbox] TestKit Menu  
- - [Toolbox] Kstuff menu
- - [Toolbox] Game Overlay Menu
- - [Toolbox] Cheats Menu (WIP)
- - [Toolbox] Controller Shortcuts
- - [Toolbox] PS5 webMAN Games menu
- - [Toolbox] Custom Game Options Menu
- - [Toolbox] Display Title IDs on Home menu
- - [Toolbox] Disable toolbox auto start
- - [Toolbox] Blu-Ray license activation 
- - [Toolbox] Disc auto eject for BD-J and LUA based exploits
- - [Toolbox] etaHEN credits and supporters
- - [Toolbox] Custom debug settings text and icon
- - [Toolbox] Auto open menu after etaHEN loads
- - [Toolbox] a number of different toolbox settings
- - React bundle (all FWs) & Self (only on 2.xx) FTP decryption Support
- - 2 seperate daemons for improved stability and reliability
- - The Util daemon will be auto restarted by the main etaHEN daemon
- - Custom System Software version (custom System info)
- - kstuff for fself and fpkg support 
- - etaHEN log in /data/etaHEN
- - (optional) System-wide controller shortcut to open itemzflow
+ - [Toolbox] Submit a Problem or Feedback: sends your message, the etaHEN logs and your etaHEN settings to the etaHEN team on PKG-Zone
+ - [Toolbox] Payloads and Plugins menu: start and stop payload ELFs, with auto start options
+ - [Toolbox] Custom Background Package Installer (needs Direct PKG installer V2 turned on for firmware 6.00 and up)
+ - [Toolbox] Kstuff menu: pause kstuff (not supported by the built-in kstuff on 14.xx), or download the latest official Kstuff-NG for your firmware
+ - [Toolbox] Game Overlay menu: CPU, GPU, RAM, IP address and experimental FPS
+ - [Toolbox] Cheats menu (WIP)
+ - [Toolbox] Controller shortcuts for the Cheats menu, the toolbox and kstuff
+ - [Toolbox] Remote Play menu
+ - [Toolbox] External HDD menu
+ - [Toolbox] TestKit menu (untested in 3.0 Beta)
+ - [Toolbox] Custom game options menu
+ - [Toolbox] Manual fan speed threshold
+ - [Toolbox] Display Title IDs on the Home menu
+ - [Toolbox] Blu-Ray license activation
+ - [Toolbox] Lite Mode
+ - [Toolbox] etaHEN credits, supporters and donation QR codes
  - Debug Settings
- - Game Dumper (Intrgrated with Itemzflow)
+ - 2 separate daemons for improved stability and reliability. The main daemon restarts the util daemon if it stops
+ - Automatic jailbreak for allowed homebrew apps
+ - Update blocker (unmounts the update partition)
  - HEN config file for settings
- - Jailbreak IPC call (jailbreaks Homebrew apps)
- - Update blocker (unmounts update partition)
- - *Optional* Illusions cheats/patches [Plugin](https://github.com/LightningMods/etaHEN-SDK/tree/main/Plugin_samples/Illusion_cheats)
+ - etaHEN logs in `/data/etaHEN`
  - *Optional* FTP server on port 1337
- - *Optional* /data allowed inside apps sandboxes
- - Klog server on port 9081
- - elf loader on port 9021 (use Johns elfldr)
- - *Optional* PS5Debug
- - Itemzflow intergration
- - *Optional* Discord RPC server on port 8000, click [here](https://github.com/jeroendev-one/ps5-rpc-client) for setup instructions 
- - *Optional* Direct PKG installer V2 service with WebUI on http://PS5_IP:12800
+ - *Optional* Klog server on port 9081
  - *Optional* Direct PKG installer service on port 9090
+ - *Optional* Direct PKG installer V2 service with WebUI on http://PS5_IP:12800
+
+The optional services are off by default. Turn them on in the toolbox under Services.
+
+> ⚠️ Direct PKG installer V2 has no password. While it is on, anyone on your network can install packages and read files from the console.
+
+### Not available in 3.0 Beta
+ - PS5Debug
+ - Game Dumper
+ - PS5 webMAN Games menu and its controller shortcut
+ - `.plugin` files, including the Illusion cheats plugin (payload ELFs work)
+ - Discord RPC server
+ - Run Linux
+ - Allow /data in App sandboxes
+ - Allow FTP access to the /dev directory
+ - Opening Itemzflow after etaHEN loads
+ - Rest Mode options for the toolbox delay and toolbox auto start
+
+If you turn off "etaHEN Toolbox on Startup", you can bring the toolbox back by loading etaHEN with an empty file named `enable_toolbox` on a USB drive, or by setting `load_toolbox=true` in the config file.
 
 ## etaHEN SDK
-make your own custom plugins via the [etaHEN SDK](https://github.com/lightningmods/etaHEN-SDK)
-More info [Here](https://github.com/LightningMods/etaHEN-SDK/blob/main/README.md)
+> `.plugin` files made with the SDK do not load in 3.0 Beta. They still work in 2.5B.
+
+make your own custom plugins via the [etaHEN SDK](https://github.com/etaHEN/etaHEN-Plugins)
+More info [Here](https://github.com/etaHEN/etaHEN-Plugins/blob/main/README.md)
 
 ## Upcoming features
- - [Toolbox] FPS Counter
  - More userland patches
  - Improved PS5 Game support (itemzflow)
  - More (consider donating)
 
-## etaHEN INI Configuration file 
-etaHEN's ini settings file can be found at `/data/etaHEN/config.ini` and can be accessed using the built-in FTP
-and is automatically created when you run etaHEN for the first time
+## etaHEN INI Configuration file
+etaHEN's settings are in `/data/etaHEN/config.ini`, which is created the first time you run etaHEN. You can edit it with the built-in FTP server. Changes to services, kstuff and startup apply the next time etaHEN loads.
 
-| INI Key             | Description                                                 | Default value |
-|---------------------|-------------------------------------------------------------|---------------|
-| `PS5Debug`          | 0 = disables PS5Debug (Sistr0) auto load, 1 = enable PS5Debug auto load | 0 (disabled) |
-| `FTP`               | 0 = disables etaHEN built-in FTP, 1 = enables it          | 1 (enabled) |
-| `discord_rpc`       | 0 = disables Discord RPC server, 1 = enables it           | 0 (disabled) |
-| `toolbox_auto_start` | 0 = disabled, 1 = enabled                                 | 1 (enabled) |
-| `Allow_data_in_sandbox` | 0 = disables /data in an apps sandbox, 1 = enables it | 1 (enabled) |
-| `DPI`               | 0 = disables The Direct PKG Installer service, 1 = enables it | 0 (disabled) |
-| `DPI_v2`            | 0 = disables DPI version 2, 1 = enables it                | 0 (disabled) |
-| `Klog`              | 0 = disables kernel logging, 1 = enables it               | 0 (disabled) |
-| `ALLOW_FTP_DEV_ACCESS` | 0 = disables FTP developer access, 1 = enables it      | 0 (disabled) |
-| `StartOption`       | 0=None, 1=Home menu, 2=Settings, 3=Toolbox, 4=itemzflow  | 0 (None) |
-| `Rest_Mode_Delay_Seconds` | Delay in seconds before patching shellui coming out rest mode | 0 (no delay) |
-| `Util_rest_kill`    | 0 = don't kill the util daemon during rest, 1 = Do kill it on rest | 0 (disabled) |
-| `Game_rest_kill`    | 0 = don't kill the open game during rest, 1 = Do kill it on rest | 0 (disabled) |
-| `disable_toolbox_auto_start_for_rest_mode` | 0 = disabled, 1 = enabled | 0 (disabled) |
-| `libhijacker_cheats` | 0 = disables libhijacker cheats, 1 = enables it          | 0 (disabled) |
-| `launch_itemzflow`  | 0 = disabled, 1 = enables auto launch of itemzflow        | 0 (disabled) |
-| `testkit`           | 0 = disabled, 1 = enables testkit mode                    | 0 (disabled) |
-| `Display_tids`      | 0 = disabled, 1 = enables display of title IDs            | 0 (disabled) |
-| `APP_JB_Debug_Msg`  | 0 = disabled, 1 = enables app jailbreak debug messages    | 0 (disabled) |
-| `etaHEN_Game_Options` | 0 = disabled, 1 = enables etaHEN game options           | 1 (enabled) |
-| `auto_eject_disc`   | 0 = disabled, 1 = enables automatic disc ejection         | 0 (disabled) |
-| `Cheats_shortcut_opt` | Multi-select option for cheats shortcut                 | 0 (CHEATS_SC_OFF) |
-| `Toolbox_shortcut_opt` | Multi-select option for toolbox shortcut               | 0 (TOOLBOX_SC_OFF) |
-| `Games_shortcut_opt` | Multi-select option for games shortcut                   | 0 (GAMES_SC_OFF) |
-| `Kstuff_shortcut_opt` | Multi-select option for kstuff shortcut                | 0 (KSTUFF_SC_OFF) |
-| `auto_eject_disc`  | 0 = disabled, 1 = enabled        | 0 (disabled) |
-| `overlay_ram`           | 0 = disabled, 1 = enabled                    | 0 (disabled) |
-| `overlay_cpu`      | 0 = disabled, 1 = enabled            | 0 (disabled) |
-| `overlay_gpu`  | 0 = disabled, 1 = enabled    | 0 (disabled) |
-| `overlay_ip` | 0 = disabled, 1 = enabled           | 1 (enabled) |
-| `overlay_kstuff` | 0 = disabled, 1 = enabled           | 1 (enabled) |
-| `Overlay_pos` | Multi-select option for game overlay                | 0 (OVERLAY_POS_TOP_LEFT) |
+3.0 uses a new format with sections. Settings from an older config file that 3.0 still supports are carried over automatically.
+
+Where no values are listed, use `true` or `false`.
+
+| Section | Key | Description | Default |
+|---------|-----|-------------|---------|
+| `[toolbox]` | `language` | `system`, `en`, `ar`, `de`, `es`, `fr`, `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`, `th`, `zh-Hans`, `zh-Hant` | `system` |
+| `[startup]` | `open_after_load` | Page to open after etaHEN loads: `none`, `home_menu`, `settings`, `toolbox` | `none` |
+|  | `load_toolbox` | Add the etaHEN Toolbox to Settings when etaHEN loads | `true` |
+|  | `eject_disc` | Eject the inserted disc after etaHEN loads | `false` |
+| `[logging]` | `level` | `off`, `error`, `warn`, `info`, `debug`, `trace` | `info` |
+| `[home_screen]` | `show_title_ids` | Show Title IDs on the Home menu | `false` |
+| `[game_menu]` | `show_etaHEN_options` | Add etaHEN entries to the game options menu | `true` |
+| `[cheats]` | `memory_backend` | `default`, `libhijacker` | `default` |
+|  | `mirror` | Where online cheats come from: `auto`, `github`, `cnb` | `auto` |
+| `[app_jailbreak]` | `enabled` | Jailbreak allowed apps automatically | `true` |
+|  | `debug_notifications` | Show a notification when an app is jailbroken | `false` |
+|  | `legacy_cmd_server` | Let apps jailbreak themselves through 127.0.0.1:9028, see [below](#jailbreaking-an-app-fpkg-using-etahen) | `false` |
+|  | `exact_title_ids` | Allowed Title IDs, separated by commas (up to 20), or `none` | `ITEM00001,NPXS39041,PKGI13337,PKGI12345,TOOL00001` |
+|  | `title_id_prefixes` | Allowed Title ID prefixes, separated by commas (up to 20), or `none` | `LAPY` |
+| `[cooling]` | `fan_control` | `automatic`, `temperature_threshold` | `automatic` |
+|  | `temperature_threshold_celsius` | 0 to 100, used with `temperature_threshold` | `77` |
+| `[overlay]` | `edge` | Screen edge for the overlay: `top`, `bottom` | `top` |
+|  | `show_cpu` | CPU temperature and usage | `true` |
+|  | `cpu_usage_mode` | `average`, `per_core` | `average` |
+|  | `show_gpu` | GPU temperature and usage | `true` |
+|  | `show_fps` | Experimental FPS counter | `true` |
+|  | `show_memory` | Memory usage | `true` |
+|  | `show_ip_address` | Console IP address | `false` |
+| `[shortcuts]` | `cheats_menu` | `off`, `r3_l3`, `l2_triangle`, `long_options`, `long_share`, `share` | `off` |
+|  | `toolbox` | `off`, `l2_r3`, `long_share`, `share` | `off` |
+| `[kstuff]` | `autoload` | Load kstuff when etaHEN starts | `true` |
+| `[ftp]` | `autoload` | Start the FTP server when etaHEN loads | `false` |
+|  | `port` | FTP port, 1 to 65535 | `1337` |
+| `[services]` | `klog_autoload` | Start the Klog server when etaHEN loads | `false` |
+|  | `package_installer_autoload` | Start the Direct PKG installer (port 9090) when etaHEN loads | `false` |
+|  | `package_installer_v2_autoload` | Start the Direct PKG installer V2 (port 12800) when etaHEN loads | `false` |
+
+Do not edit `schema_version` under `[meta]`. Other toolbox options are kept in `/data/etaHEN/shellui.ini`; change those in the toolbox.
 
 ## DPI API details for tool creators 
 etaHEN's Direct PKG Installer currently is very simple and is considered a WIP
@@ -155,14 +195,16 @@ the service flow is as follows
 ```
 { "url" : "http://xxxx" }
 ```
+   You can also add any of these optional text fields: `content_name`, `content_id`, `playgo_scenario_id`, `ex_uri` and `icon_url`. The whole request must be under 4096 bytes
 3. etaHEN will then send back the return value (0 on success)
 ```
 { "res" : "0" }
 ```
 4. etaHEN will close the client socket after the return json is sent
 
+## Jailbreaking an app (FPKG) using etaHEN
 
-## Jailbreaking an app (FPKG) using etaHEN (non-whitelist method, Network and Legacy CMD server toolbox setting required)
+This is the non-whitelist method and needs networking. First turn on `[Debug] Legacy Jailbreak CMD Server` in the toolbox settings, or set `legacy_cmd_server=true` under `[app_jailbreak]` in the config file. It is off by default because any running app can use it. It only accepts connections from the console itself, and `JAILBREAK_CMD` is the only command it supports.
 
 ```
 enum Commands : int {
@@ -248,10 +290,13 @@ int main()
 ## Contributors
 - [John Tornblom / PS5-Payload-dev](https://github.com/john-tornblom)
 - [Buzzer](https://github.com/buzzer-re)
-- [sleirsgoevy](https://github.com/sleirsgoevy)
+- [sleirsgoevy](https://github.com/sleirsgoevy) (kstuff)
+- [EchoStretch](https://github.com/EchoStretch), [Pharaoh2k](https://github.com/Pharaoh2k) and the Kstuff-NG contributors
 - [ChendoChap](https://github.com/ChendoChap)
 - [astrelsky](https://github.com/astrelsky)
+- [SkidGFX](https://github.com/skidgfx)
 - [illusion](https://github.com/illusion0001)
+- [YassineElbouchaibi](https://github.com/YassineElbouchaibi) (Direct PKG installer advanced options)
 - CTN & [SiSTR0](https://github.com/SiSTR0) for PS5Debug
 - [Nomadic](https://github.com/jeroendev-one) (Discord RPC feature)
 
@@ -261,7 +306,6 @@ int main()
 - [Dizz](https://github.com/DizzRL)
 - [BedroZen](https://twitter.com/BedroZen)
 - [MODDED WARFARE](https://twitter.com/MODDED_WARFARE)
-
 
 ## Join us on the Support Discord
 - https://discord.gg/xs2F46tKzK

@@ -5,7 +5,7 @@
 #include "kdlsym.h"
 #include "util.h"
 #include "patch_shellcore.h"
-#include "proc.h"
+#include <hen/proc.h>
 
 #include "shellcore_patches/1_00.h"
 #include "shellcore_patches/1_02.h"

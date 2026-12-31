@@ -20,6 +20,10 @@ along with this program; see the file COPYING. If not, see
 #include <vector>
 #include <iostream>
 #include "defs.h"
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 extern "C" uint8_t toolbox_start[];
 extern "C" int32_t toolbox_end;
@@ -142,7 +146,6 @@ typedef struct {
     std::string version;
 } Payloads_Apps;
 
-
 // Game Entry structure definition
 struct GameEntry {
     std::string tid;         // Title ID
@@ -153,6 +156,317 @@ struct GameEntry {
     std::string icon_path;   // Path to icon
     std::string id;          // Button ID
   };
+
+extern std::string running_tid;
+
+namespace hen::debug_settings_route {
+
+enum class UriKind {
+  WithMode,
+  Simple,
+};
+
+enum class RouteVariant {
+  Standard,
+  Old,
+};
+
+inline constexpr uint32_t kVersionMin = 0x00000000;
+inline constexpr uint32_t kVersionMax = 0xffffffff;
+inline constexpr size_t kSourceHashLength = 20;
+
+struct RouteDefinition {
+  RouteVariant variant;
+  const char *with_mode_uri;
+  const char *simple_uri;
+};
+
+struct SettingsBundleFingerprint {
+  uint32_t hbc_file_length;
+  uint8_t source_hash[kSourceHashLength];
+};
+
+struct CompatibilityProfile {
+  const char *name;
+  uint32_t min_version;
+  uint32_t max_version;
+  RouteVariant variant;
+  const SettingsBundleFingerprint *settings_bundles;
+  size_t settings_bundle_count;
+};
+
+inline constexpr RouteDefinition kStandardRoute{
+    RouteVariant::Standard,
+    "pssettings:play?mode=settings&function=debug_settings",
+    "pssettings:play?function=debug_settings",
+};
+
+inline constexpr RouteDefinition kOldRoute{
+    RouteVariant::Old,
+    "pssettings:play?mode=settings&function=debug_settings_old",
+    "pssettings:play?function=debug_settings_old",
+};
+
+inline constexpr SettingsBundleFingerprint kStandardSettingsBundles[] = {
+    {
+        0x4b1934, // 9.00 NPXS40008
+        {0x72, 0x18, 0x8b, 0x52, 0xb1, 0x2b, 0xad, 0x6a, 0xf9, 0x0c,
+         0x90, 0xa8, 0x48, 0xb7, 0xfd, 0x76, 0xe5, 0xaf, 0x10, 0x2d},
+    },
+    {
+        0x4ba2c0, // 9.40 NPXS40008
+        {0x4f, 0x1a, 0xe4, 0xb6, 0x78, 0x6c, 0xc9, 0x66, 0x46, 0xe1,
+         0x4e, 0xec, 0x92, 0x3d, 0x09, 0xc3, 0xc0, 0x31, 0xe9, 0x80},
+    },
+    {
+        0x4ba1f0, // 9.60 NPXS40008
+        {0x59, 0x50, 0x6d, 0x7b, 0x5c, 0x59, 0x51, 0x96, 0xb2, 0x16,
+         0x61, 0x26, 0x4b, 0xc9, 0xc1, 0xb4, 0x87, 0xd2, 0x1b, 0x51},
+    },
+    {
+        0x4dda8c, // 10.01 NPXS40008
+        {0xad, 0x6c, 0xf2, 0xd6, 0xf8, 0x97, 0x4c, 0xcd, 0x34, 0xb1,
+         0x4e, 0x69, 0xbb, 0x6e, 0x34, 0x0e, 0x8d, 0xec, 0x5d, 0xc5},
+    },
+    {
+        0x4e0954, // 10.6 NPXS40008
+        {0x31, 0x65, 0x1a, 0x18, 0x8d, 0x49, 0xb2, 0x3b, 0x76, 0x35,
+         0xaf, 0xa4, 0x49, 0x39, 0x5e, 0x0f, 0xbd, 0x9f, 0x68, 0x2a},
+    },
+    {
+        // 10.2 and 10.4 NPXS40008 dumps are byte-identical.
+        0x4e089c, // 10.2/10.4 NPXS40008
+        {0xab, 0xb8, 0xfd, 0xf5, 0xa8, 0x94, 0xce, 0x6f, 0xd1, 0xe9,
+         0x93, 0x81, 0xd0, 0x86, 0x6b, 0x33, 0xf2, 0x79, 0xc7, 0xb9},
+    },
+};
+
+inline constexpr SettingsBundleFingerprint kOldRouteSettingsBundles[] = {
+    {
+        0x4fa540, // 11.0 NPXS40008
+        {0x18, 0x24, 0xc9, 0xfb, 0x56, 0x2e, 0x31, 0xee, 0xf6, 0x51,
+         0xbb, 0x38, 0x74, 0xc1, 0xc7, 0x3f, 0x7f, 0x6e, 0x24, 0xb0},
+    },
+    {
+        0x4f45b8, // 11.2 NPXS40008
+        {0xd0, 0x34, 0x62, 0xa9, 0x12, 0xc4, 0xb5, 0xb8, 0xdb, 0x4a,
+         0x98, 0xd0, 0x44, 0xb9, 0xd4, 0x88, 0xa2, 0xdf, 0xfc, 0x7a},
+    },
+    {
+        0x4f45c4, // 11.4 NPXS40008
+        {0xa7, 0xb7, 0x31, 0x57, 0x1f, 0x84, 0xb6, 0xcd, 0xaf, 0x7c,
+         0x42, 0x27, 0xa9, 0x80, 0xba, 0x5e, 0xe2, 0x00, 0x04, 0xa8},
+    },
+    {
+        0x4f4bfc, // 11.6 NPXS40008
+        {0x92, 0x56, 0x61, 0x24, 0xb6, 0xcf, 0xe0, 0xb0, 0xa7, 0xc8,
+         0x12, 0xfc, 0x8a, 0x3b, 0xbf, 0xcf, 0x32, 0xac, 0x46, 0x83},
+    },
+    {
+        // 12.0 and 12.02 NPXS40008 dumps are byte-identical.
+        0x4e7bec, // 12.0/12.02 NPXS40008
+        {0xfc, 0x7c, 0x4f, 0x15, 0xaf, 0x42, 0x92, 0x9e, 0x1d, 0x52,
+         0x42, 0x0c, 0x2d, 0x17, 0x49, 0x44, 0xb4, 0xa8, 0x80, 0x43},
+    },
+    {
+        0x4e9028, // 12.6 NPXS40008
+        {0x75, 0x74, 0x7b, 0xb5, 0xfa, 0x7e, 0x3a, 0x4e, 0x22, 0xd5,
+         0x57, 0x88, 0x2f, 0x52, 0x81, 0xe4, 0xd1, 0xf1, 0x29, 0x59},
+    },
+    {
+        0x4e9048, // 12.7 NPXS40008
+        {0x44, 0x5d, 0xa8, 0xbc, 0xba, 0x93, 0xda, 0x16, 0x54, 0x73,
+         0xd3, 0xda, 0x49, 0x1d, 0x9b, 0x13, 0xf9, 0x63, 0x16, 0xcd},
+    },
+    {
+        // 12.4 and 12.20 NPXS40008 dumps are byte-identical.
+        0x4e8e54, // 12.4/12.20 NPXS40008
+        {0x5d, 0x44, 0x61, 0x85, 0x8b, 0x0a, 0x38, 0xfc, 0x6e, 0x7b,
+         0x08, 0x6d, 0xbf, 0xda, 0xb6, 0x19, 0x51, 0x59, 0x08, 0x0e},
+    },
+};
+
+inline constexpr CompatibilityProfile kCompatibilityProfiles[] = {
+    {
+        "standard-through-10.6",
+        kVersionMin,
+        0x1006ffff,
+        RouteVariant::Standard,
+        kStandardSettingsBundles,
+        sizeof(kStandardSettingsBundles) / sizeof(kStandardSettingsBundles[0]),
+    },
+    {
+        "old-route-11.x-plus",
+        0x11000000,
+        kVersionMax,
+        RouteVariant::Old,
+        kOldRouteSettingsBundles,
+        sizeof(kOldRouteSettingsBundles) / sizeof(kOldRouteSettingsBundles[0]),
+    },
+};
+
+class DebugSettingsRoutePolicy {
+public:
+  constexpr DebugSettingsRoutePolicy()
+      : variant_(RouteVariant::Standard) {}
+
+  constexpr explicit DebugSettingsRoutePolicy(RouteVariant variant)
+      : variant_(variant) {}
+
+  static constexpr DebugSettingsRoutePolicy for_system_version(
+      uint32_t system_version) {
+    return DebugSettingsRoutePolicy(resolve_variant(system_version));
+  }
+
+  constexpr RouteVariant variant() const {
+    return variant_;
+  }
+
+  constexpr bool uses_old_route() const {
+    return variant_ == RouteVariant::Old;
+  }
+
+  constexpr const char *toolbox_uri(UriKind kind) const {
+    const RouteDefinition &definition = route_definition();
+    return kind == UriKind::WithMode ? definition.with_mode_uri
+                                     : definition.simple_uri;
+  }
+
+  std::string rewrite(std::string_view uri) const {
+    if (!uses_old_route())
+      return std::string(uri);
+    return rewrite_function_param(std::string(uri), "debug_settings_old");
+  }
+
+private:
+  static constexpr RouteVariant resolve_variant(uint32_t system_version) {
+    for (const CompatibilityProfile &profile : kCompatibilityProfiles) {
+      if (system_version >= profile.min_version &&
+          system_version <= profile.max_version) {
+        return profile.variant;
+      }
+    }
+    return RouteVariant::Standard;
+  }
+
+  constexpr const RouteDefinition &route_definition() const {
+    return uses_old_route() ? kOldRoute : kStandardRoute;
+  }
+
+  static std::string rewrite_function_param(std::string uri,
+                                            std::string_view new_value) {
+    const size_t query_begin = uri.find('?');
+    if (query_begin == std::string::npos)
+      return uri;
+
+    const size_t fragment_begin = uri.find('#', query_begin + 1);
+    const size_t query_end =
+        fragment_begin == std::string::npos ? uri.size() : fragment_begin;
+
+    size_t part_begin = query_begin + 1;
+    while (part_begin <= query_end) {
+      size_t part_end = uri.find('&', part_begin);
+      if (part_end == std::string::npos || part_end > query_end)
+        part_end = query_end;
+
+      const size_t equals = uri.find('=', part_begin);
+      if (equals != std::string::npos && equals < part_end) {
+        const std::string_view key(uri.data() + part_begin,
+                                   equals - part_begin);
+        const size_t value_begin = equals + 1;
+        const std::string_view value(uri.data() + value_begin,
+                                     part_end - value_begin);
+        if (key == "function" && value == "debug_settings") {
+          uri.replace(value_begin, value.size(), new_value.data(),
+                      new_value.size());
+          return uri;
+        }
+      }
+
+      if (part_end == query_end)
+        break;
+      part_begin = part_end + 1;
+    }
+    return uri;
+  }
+
+  RouteVariant variant_;
+};
+
+inline bool source_hash_equals(
+    const uint8_t *source_hash,
+    const SettingsBundleFingerprint &fingerprint) {
+  if (!source_hash)
+    return false;
+  for (size_t i = 0; i < kSourceHashLength; ++i) {
+    if (source_hash[i] != fingerprint.source_hash[i])
+      return false;
+  }
+  return true;
+}
+
+inline bool settings_bundle_is_supported(uint32_t hbc_file_length,
+                                         const uint8_t *source_hash) {
+  for (const CompatibilityProfile &profile : kCompatibilityProfiles) {
+    for (size_t i = 0; i < profile.settings_bundle_count; ++i) {
+      const SettingsBundleFingerprint &fingerprint = profile.settings_bundles[i];
+      if (hbc_file_length == fingerprint.hbc_file_length &&
+          source_hash_equals(source_hash, fingerprint)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace hen::debug_settings_route
+
+#pragma region ITSJOKERZZ PLUGIN LOADER CODE 
+
+struct proc_entry_t {
+    std::vector<std::string> proc_names;
+    std::vector<std::string> prx_paths;
+    bool autoload = false; // Added flag
+};
+
+struct proc_list_t {
+    std::vector<proc_entry_t> entries;
+
+    proc_entry_t* get_or_create_for_path(const std::string& name, const std::string* path = nullptr, bool autoload = false) {
+        if (!path) {
+            for (auto &e : entries) {
+                if (std::find(e.proc_names.begin(), e.proc_names.end(), name) != e.proc_names.end()) {
+                    if (autoload) e.autoload = true; 
+                    return &e;
+                }
+            }
+        } else {
+            for (auto &e : entries) {
+                if (std::find(e.prx_paths.begin(), e.prx_paths.end(), *path) != e.prx_paths.end()) {
+                    if (std::find(e.proc_names.begin(), e.proc_names.end(), name) == e.proc_names.end())
+                        e.proc_names.push_back(name);
+                    
+                    if (autoload) e.autoload = true; // Set flag if found
+                    return &e;
+                }
+            }
+        }
+
+        entries.emplace_back();
+        entries.back().proc_names.push_back(name);
+        if (path) entries.back().prx_paths.push_back(*path);
+        entries.back().autoload = autoload; // Set flag for new entry
+        return &entries.back();
+    }
+};
+
+int parse_pluginldr_ini_file(proc_list_t &plist);
+
+bool is_prx_loaded_remote(pid_t pid, const std::string &full_path, uint64_t *out_handle = nullptr);
+bool loadStart_plugin_remote(pid_t pid, const char* prx_path);
+bool unloadStop_plugin_remote(pid_t pid, const char* prx_path);
+
+#pragma endregion
 
 extern std::vector<GameEntry> games_list;
 enum Cheats_Shortcut{
@@ -222,6 +536,7 @@ typedef struct etaHENSettings_t
     bool debug_legacy_cmd_server = false;
     bool etaHEN_game_opts = true;
     bool auto_eject_disc = false;
+    bool kstuff_autoload = true;
     bool overlay_gpu = true;
     bool overlay_cpu = true;
 	bool overlay_ram = true;
@@ -386,7 +701,7 @@ extern bool is_patches_plugin_running;
 typedef int (*DecryptRnpsBundle_t)(uint8_t* data, int offset, int size);
 
 extern "C" DIR * opendir(const char*);
-extern "C" struct dirent* readdir(DIR*);
+// extern "C" struct dirent* readdir(DIR*);
 extern "C" int closedir(DIR*);
 
 void notify(const char* text, ...);
@@ -407,7 +722,7 @@ std::vector<unsigned char> encrypt_decrypt(const unsigned char *data, size_t siz
 void ReloadRNPSApp(const char* title_id);
 
 bool is_valid_plugin(CustomPluginHeader& header);
-void generate_plugin_xml(std::string& xml_buffer, bool plugins_xml);
+void generate_plugin_xml(std::string &xml_buffer, int plugin_type);
 void generate_remote_play_xml(std::string& xml_buffer);
 void Patch_Main_thread_Check(MonoImage * image_core);
 uint64_t Get_Address_of_Method(MonoImage* Assembly_Image, const char* Name_Space, const char* Class_Name, const char* Method_Name, int Param_Count);
@@ -422,7 +737,8 @@ bool LoadSettings();
 bool SaveSettings();
 bool SetVersionString(const char* str);
 int SendShelluiNotify();
-void Terminate();
+void prepare_home_screen_exit();
+void record_home_screen_note(const char* note);
 bool Start_Kit_Hooks();
 extern int (*Orig_AppInstUtilInstallByPackage)(MonoString* uri, MonoString* ex_uri, MonoString* playgo_scenario_id, MonoString* content_id, MonoString* content_name, MonoString* icon_url, uint32_t slot, bool is_playgo_enabled, MonoObject* pkg_info, MonoArray* languages, MonoArray* playgo_scenario_ids, MonoArray* content_ids);
 
@@ -572,7 +888,6 @@ extern int (*oOnPress)(MonoObject* Instance, MonoObject* element, MonoObject* e)
 extern int (*oOnPreCreate)(MonoObject* Instance, MonoObject* element);
 extern MonoString* (*CxmlUri)(MonoObject* obj,MonoString* uri);
 extern bool (*CheckRemotePlayRestriction_Orig)(MonoObject* instance);
-extern void (*oTerminate)(void);
 extern void (*UpdateImposeStatusFlag_Orig)(MonoObject* scene, MonoObject* frontActiveScene);
 
 extern int (*GetHwSerialNumber)(MonoArray* serial);
@@ -589,8 +904,7 @@ extern DecryptRnpsBundle_t DecryptRnpsBundle;
 extern int (*__sys_regmgr_call)(long, long, int*, int*, long);
 
 /* ================================= HOOKED MONO FUNCS ============================================= */
-extern  std::vector<Plugins> plugins_list;
-extern  std::vector<Plugins> auto_list;
+extern  std::vector<Plugins> plugins_list, auto_list, app_list;
 extern  std::vector<Payloads_Apps> payloads_apps_list, custom_pkg_list;
 extern  std::string dec_xml_str;
 extern  std::string dec_list_xml_str;
@@ -613,6 +927,7 @@ extern MonoImage* pui_img;
 extern MonoImage* AppSystem_img;
 extern MonoObject* Game;
 
+int get_ip_address(char *ip_address, size_t size);
 
 
 MonoObject* CreateUIColor(float r, float g, float b, float a);
@@ -645,6 +960,7 @@ void CallDecrypt(unsigned char* bundleData, int bundleOffset, int bundleSize,  i
 bool uri_boot_hook(MonoString* uri, int opt, MonoString* titleIdForBootAction);
 bool uri_boot_hook_2(MonoString* uri, int opt);
 GamePadData GetData_hook(int deviceIndex);
+extern void (*ReactNavigatorManager_UpdateNavigationState_Orig)(MonoObject* instance, MonoObject* state);
 void OnShareButton(MonoObject * data);
 void CaptureScreen_old(MonoObject*  inst, int userId, long deviceId, int capType, MonoObject* capInfo);
 void CaptureScreen_new(MonoObject*  inst, int userId, long deviceId, int capType,  MonoString* format, MonoObject* capInfo);
@@ -654,5 +970,19 @@ int ioctl_hook (int fd, unsigned long request, void *argp);
 int LaunchApp(MonoString* titleId, uint64_t* args, int argsSize, LaunchAppParam *param);
 int sceRegMgrGetInt_hook(long regid, int* out_val);
 void generate_custom_pkg_xml(std::string& xml_buffer);
+void ReactNavigatorManager_UpdateNavigationState_Hook(MonoObject *instance,
+                                                      MonoObject *state);
+void shellui_configure_debug_settings_route(uint32_t system_version);
+extern void (*DebugSettings_GetModel_Orig)(MonoObject* instance, MonoObject* param, MonoObject* promise);
+
+void DebugSettings_GetModel_Hook(MonoObject *instance, MonoObject *param,
+                                 MonoObject *promise);
+void patch_homeui_top_nav(unsigned char *buffer, int *size_ptr,
+                          int buffer_capacity);
+void install_homeui_top_nav_hooks(MonoImage *react_pui);
+void shellui_request_homeui_top_nav_reload(void);
+void shellui_poll_homeui_top_nav_reload(void);
+void patch_settings_bundle(unsigned char *buffer, int size);
 void createJson_hook(MonoObject* inst, MonoObject* array, MonoString* id, MonoString* label = nullptr, MonoString* actionUrl = nullptr, MonoString* actionId = nullptr, MonoString* messageId = nullptr, MonoObject* subMenu = nullptr, bool enable = true);
 /* ================================= HOOKED MONO FUNCS ============================================= */
+

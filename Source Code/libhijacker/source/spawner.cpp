@@ -1,3 +1,4 @@
+#include <hen/log.h>
 #include "dbg/dbg.hpp"
 #include "hijacker.hpp"
 #include "hijacker/hijacker.hpp"
@@ -98,14 +99,14 @@ UniquePtr<Hijacker> Spawner::spawn() {
 
 	if (id == lastPid) {
 		// catastrophic failure
-		puts("catastrophic failure\n");
-		printf("lastPid %d id %d\n", lastPid, id);
+		LOG_ERROR("catastrophic failure");
+		LOG_DEBUG("lastPid %d id %d", lastPid, id);
 		return nullptr;
 	}
 
 	UniquePtr<dbg::ProcessInfo> info = new dbg::ProcessInfo(id);
 
-	printf("spawned %s\n", info->name().c_str());
+	LOG_DEBUG("spawned %s", info->name().c_str());
 	// TODO: time from here until the stack pointer is set
 	UniquePtr<Hijacker> spawned = nullptr;
 	while (spawned == nullptr) {
@@ -166,11 +167,11 @@ UniquePtr<Hijacker> Spawner::bootstrap(Hijacker &hijacker) {
 		ProcessPointer<Args::Result> pres{pid, argbuf};
 		Args::Result res = *pres;
 		if (res.state == -1) {
-			printf("spawn failed err: %s\n", strerror(res.err));
+			LOG_ERROR("spawn failed err: %s", strerror(res.err));
 		} else if (res.state > 1) {
-			printf("spawn failed %d\n", res.state);
+			LOG_ERROR("spawn failed %d", res.state);
 		} else {
-			printf("spawn failed state: %llx err: 0x%llx\n", (unsigned long long) res.state, (unsigned long long) res.err);
+			LOG_ERROR("spawn failed state: %llx err: 0x%llx", (unsigned long long) res.state, (unsigned long long) res.err);
 		}
 		return nullptr;
 	}

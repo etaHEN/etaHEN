@@ -23,6 +23,12 @@ int sceSystemServiceLaunchApp(const char *, char **, app_launch_ctx_t *);
 }
 
 #define SHELL_DEBUG 1
+
+/* Logging / notification helpers defined in the util daemon (C++ linkage),
+ * forward-declared the same way sibling TUs (e.g. DirectPKGInstaller.cpp) do. */
+void etaHEN_log(const char *fmt, ...);
+void notify(bool show_watermark, const char *text, ...);
+
 #include <sys/stat.h>
 #include <fstream>
 #include <ctime>
@@ -30,6 +36,7 @@ int sceSystemServiceLaunchApp(const char *, char **, app_launch_ctx_t *);
 #include <random>
 #include <sys/mount.h>
 #include <sstream>
+#include <hen/notify.h>
 
 using json = nlohmann::json;
 

@@ -23,7 +23,6 @@
 
 
 bool ftp_started = false;
-void notify(bool error, const char *fmt, ...);
 extern atomic_bool rest_mode_action;
 extern char ip_address[];
 
@@ -2499,7 +2498,7 @@ bool StartFTP(void) {
 
   srand(time(NULL) ^ getpid());
   ftp_started = false;
-  if (get_ip_address(&ip_address[0]) < 0){
+  if (get_ip_address(&ip_address[0], 16) < 0){
     etaHEN_log("[FTP Module] Failed to get IP address");
     notify(true, "FTP failed to start!\nFailed to get IP address");
     return false;
@@ -2518,7 +2517,7 @@ void ShutdownFTP(void) {
 void check_ftp_addr_change(void) {
 
   char func_ip_address[16];
-  if (get_ip_address(&func_ip_address[0]) < 0)
+  if (get_ip_address(&func_ip_address[0], sizeof(func_ip_address)) < 0)
     return;
 
   if (strcmp(&ip_address[0], &func_ip_address[0]) != 0) {

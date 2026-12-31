@@ -25,7 +25,11 @@ along with this program; see the file COPYING. If not, see
 #include <stdbool.h>
 #include <libhttp2.h>
 #include <minizip/unzip.h>
-#include "../extern/tiny-json/tiny-json.hpp"
+#include <tiny-json.hpp>
+
+/* Logging helper provided by the util daemon; forward-declared the same way
+ * sibling C translation units (ftp.c, klog.c) do. */
+void etaHEN_log(const char *fmt, ...);
 
 #define TEST_USER_AGENT "etaHEN_Downloader"
 #include <curl/curl.h>
@@ -153,8 +157,10 @@ bool download_file(const char* url, const char* dst) {
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_file_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &progress);
-    curl_easy_setopt(curl, CURLOPT_PROGRESSFUNCTION, progress_callback);
-    curl_easy_setopt(curl, CURLOPT_PROGRESSDATA, &progress);
+    /* progress_callback has the curl_off_t (xferinfo) signature, so pair it with
+     * CURLOPT_XFERINFOFUNCTION rather than the legacy double-based PROGRESSFUNCTION. */
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_callback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progress);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, TEST_USER_AGENT);

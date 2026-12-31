@@ -14,6 +14,10 @@ You should have received a copy of the GNU General Public License
 along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
+#include "kstuff_pause.hpp"
+#include <hen/settings.hpp>
+#include <hen/system_tmp.h>
+#include <atomic>
 #include "HookedFuncs.hpp"
 #include "RemotePlay.h"
 #include "Detour.h"
@@ -26,7 +30,7 @@ along with this program; see the file COPYING. If not, see
 #include <sys/stat.h>
 #include <fstream>
 #include <unistd.h>
-#include <util.hpp>
+//#include <util.hpp>
 #include <vector>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -34,7 +38,18 @@ along with this program; see the file COPYING. If not, see
 #include <signal.h>
 extern "C"{
 #include <ps5/kernel.h>
+
+long pt_call3(pid_t pid, intptr_t addr,
+              uint64_t a1, uint64_t a2, uint64_t a3,
+              uint64_t a4, uint64_t a5, uint64_t a6);
 }
+
+#include <hen/pt.h>
+#include <unordered_set>
+#include <dirent.h>
+#include <algorithm>
+#include <string>
+
 
 extern bool is_6xx, is_3xx;
 /* ================================= ORIG HOOKED MONO FUNCS ============================================= */
@@ -45,8 +60,8 @@ uint64_t(*GetManifestResourceStream_Original)(uint64_t inst, MonoString* FileNam
 uint64_t(*GetManifestResourceInternal_Orig)(MonoObject* instance, MonoString* name, int* size, MonoObject& module) = nullptr;
 void (*UpdateImposeStatusFlag_Orig)(MonoObject* Instance, MonoObject* a) = nullptr;
 bool (*CheckRemotePlayRestriction_Orig)(MonoObject* instance) = nullptr;
-void (*oTerminate)(void) = nullptr;
 GamePadData (*GetData)(int deviceIndex) = nullptr;
+void (*ReactNavigatorManager_UpdateNavigationState_Orig)(MonoObject* instance, MonoObject* state) = nullptr;
 
 int (*GetHwSerialNumber)(MonoArray* serial) = nullptr;
 int (*GetHwModelName)(MonoArray* serial) = nullptr;
@@ -101,6 +116,7 @@ bool is_custom_pkg = false;
 bool is_debug_settings = false;
 bool is_cheats = false;
 bool is_auto_plugin = false;
+bool is_app_plugin = false;
 bool is_tk_menu = false;
 bool is_remote_play = false;
 bool is_hb_loader = false;
@@ -110,8 +126,59 @@ bool cheats_shortcut_activated_not_open = false;
 bool game_shortcut_activated = false;
 bool game_shortcut_activated_media = false;
 
+void (*DebugSettings_GetModel_Orig)(MonoObject* instance, MonoObject* param, MonoObject* promise) = nullptr;
+
 extern int cheatEnabledMap[MAX_CHEATS]; // holds the current activated/deactivated cheats, used for onPreCreateHook
 std::string currentCheatTID; // holds current title ID being cheated, this is used to reset the map above
+
+static constexpr auto kLegacyNavDebounce = std::chrono::milliseconds(750);
+static std::chrono::steady_clock::time_point g_last_legacy_nav{};
+
+static bool within_legacy_nav_debounce() {
+  const auto now = std::chrono::steady_clock::now();
+  if (g_last_legacy_nav.time_since_epoch().count() != 0 &&
+      (now - g_last_legacy_nav) < kLegacyNavDebounce) {
+    return true;
+  }
+  g_last_legacy_nav = now;
+  return false;
+}
+
+namespace {
+
+hen::debug_settings_route::DebugSettingsRoutePolicy g_debug_settings_route;
+
+} // namespace
+
+void shellui_configure_debug_settings_route(uint32_t system_version) {
+  g_debug_settings_route =
+      hen::debug_settings_route::DebugSettingsRoutePolicy::for_system_version(
+          system_version);
+}
+
+bool shellui_debug_settings_uses_old_route(void) {
+  return g_debug_settings_route.uses_old_route();
+}
+
+const char *shellui_debug_settings_toolbox_uri(void) {
+  return g_debug_settings_route.toolbox_uri(
+      hen::debug_settings_route::UriKind::WithMode);
+}
+
+const char *shellui_debug_settings_toolbox_uri_simple(void) {
+  return g_debug_settings_route.toolbox_uri(
+      hen::debug_settings_route::UriKind::Simple);
+}
+
+std::string shellui_rewrite_debug_settings_route(const std::string &uri) {
+  return g_debug_settings_route.rewrite(uri);
+}
+
+static void clear_legacy_nav_debounce(const char *why) {
+  g_last_legacy_nav = {};
+  shellui_log("[DBG-NAV] debounce cleared (%s)", why);
+}
+
 
 void RemoveGameWidget(RemoveWidget widget) {
 
@@ -291,30 +358,26 @@ bool if_exists(const char* path) {
 	return (stat(path, &buffer) == 0);
 }
 
-int get_ip_address(char* ip_address)
+#include <hen/net.h>
+#include <ps5/net_ctl.h>
+
+int get_ip_address(char *ip_address, size_t size)
 {
-    unsigned int ret = 0;
-    SceNetCtlInfo info;
+	const hen_net_ip_status status = hen_net_get_ip_address(ip_address, size);
 
-    ret = sceNetCtlGetInfo(14, &info);
-    if (ret < 0) {
-        goto error;
-    }
+	if (status == HEN_NET_IP_DISCONNECTED || status == HEN_NET_IP_UNAVAILABLE) {
+		shellui_log("get_ip_address: Network is disconnected or unavailable");
+	}
 
-    memcpy(ip_address, info.ip_address, sizeof(info.ip_address));
-
-    return ret;
-
-error:
-    memcpy(ip_address, "IP NOT FOUND", sizeof(info.ip_address));
-    return -1;
+	return status == HEN_NET_IP_OK ? 0 : -1;
 }
+
 
 void patch_bundle_strings(unsigned char* buffer, int* size_ptr, int actual_size) {
   if (!buffer || !size_ptr) {
       return;
   }
-  
+  #if 0
   // Replace "Debug Settings" with "etaHEN Toolbox"
   int count = replace_all(buffer, size_ptr, actual_size, "Debug Settings", "etaHEN Toolbox");
 #if SHELL_DEBUG == 1
@@ -326,21 +389,43 @@ void patch_bundle_strings(unsigned char* buffer, int* size_ptr, int actual_size)
 #else
   (void)count;
 #endif
+#endif
   
   // Replace "icon_setting" with "etahen_sicon"
   replace_all(buffer, size_ptr, actual_size, "icon_setting", "etahen_sicon");
 }
+
+void ShellHexDump(const void *data, size_t size);
 
 int ioctl_hook(int fd, unsigned long request, void *argp) {
   const int IOCTL_SYSCALL = 0x36;
   const unsigned long  DECRYPT_RNPS_BUNDLE = 0xC0105203; // RNPS request code for ioctl
 
   int ret = __syscall(IOCTL_SYSCALL, fd, request, argp);
-  if (ret == 0 && request == DECRYPT_RNPS_BUNDLE) {
+  if ( ret == 0 && request == DECRYPT_RNPS_BUNDLE) {
       ioctl_C0105203_args *args = (ioctl_C0105203_args *)argp;
 #if SHELL_DEBUG == 1
-      shellui_log("ioctl_hook called with fd: %d, request: 0x%X, argp: %p", fd, request, argp);
+      shellui_log("ioctl_hook called with fd: %d, request: 0x%lX, argp: %p", fd, request, argp);
 #endif
+      if (!args || !args->buffer || args->size <= 0) {
+#if SHELL_DEBUG == 1
+          shellui_log("homeui_top_nav_patch: ioctl RNPS args invalid");
+#endif
+          return ret;
+      }
+#if SHELL_DEBUG == 1
+      const unsigned char *p = (const unsigned char *)args->buffer;
+      const unsigned char b0 = args->size > 0 ? p[0] : 0;
+      const unsigned char b1 = args->size > 1 ? p[1] : 0;
+      const unsigned char b2 = args->size > 2 ? p[2] : 0;
+      const unsigned char b3 = args->size > 3 ? p[3] : 0;
+      shellui_log("homeui_top_nav_patch: ioctl RNPS buffer=%p size=%d "
+                  "head=%02x %02x %02x %02x",
+                  args->buffer, args->size, b0, b1, b2, b3);
+#endif
+      unsigned char *buffer = static_cast<unsigned char *>(args->buffer);
+      patch_settings_bundle(buffer, args->size);
+      patch_homeui_top_nav(buffer, &args->size, args->size);
       patch_bundle_strings((unsigned char*)args->buffer, &args->size, args->size);
   }
   return ret;
@@ -469,7 +554,64 @@ void pause_resume_kstuff(KstuffPauseStatus opt, bool notify_user)
       sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdba850;
     success = true;
     break;
- 
+
+  case 0x11000000:
+  case 0x11200000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdcbc78;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdcbdf0;
+        success = true;
+    break;
+    
+  case 0x11400000:
+  case 0x11600000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdcbc98;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdcbe10;
+        success = true;
+    break;
+
+  case 0x12000000:
+  case 0x12020000:
+  case 0x12100000:
+  case 0x12200000:
+  case 0x12400000:
+  case 0x12600000:
+  case 0x12700000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdcc978;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdccaf0;
+        success = true;
+    break;
+
+  case 0x13000000:
+  case 0x13200000:
+    // NOTE: kstuff-ng (Fenix46/ReSo72) 13_00/13_20 list sysentvec 0xddd8b8 /
+    // sysentvec_ps4 0xddda30 (differs by 0x10 from the values below). Left as-is
+    // pending confirmation against the bundled kstuff.elf build.
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xddd8a8;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xddda20;
+        success = true;
+    break;
+
+  case 0x13400000:
+  case 0x13420000:
+  case 0x13600000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xddd8f8;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xddda70;
+        success = true;
+    break;
+
+  case 0x14000000:
+  case 0x14100000:
+  case 0x14200000:
+  case 0x14220000:
+  case 0x14230000:
+  case 0x14400000:
+  case 0x14420000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdeddb8;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdedf48;
+        success = true;
+    break;
+
+
   default:
     notify("Unsupported firmware");
   }
@@ -479,19 +621,19 @@ void pause_resume_kstuff(KstuffPauseStatus opt, bool notify_user)
       return;
   }
 
-  global_conf.kstuff_pause_opt = opt;
+  static KstuffHookSwitch ps5_hooks;
+  static KstuffHookSwitch ps4_hooks;
+  const auto reader = [](intptr_t vec) {
+    return [vec] { return kernel_getshort(vec + 14); };
+  };
+  const auto writer = [](intptr_t vec) {
+    return [vec](uint16_t value) { kernel_setshort(vec + 14, value); };
+  };
 
-  if(opt == NOT_PAUSED){
-    bool ps4_unpaused = false;
-    bool ps5_unpaused = false;
-    if(kernel_getshort(sysentvec_ps4 + 14) == 0xffff) {
-        kernel_setshort(sysentvec_ps4 + 14, 0xdeb7);
-        ps4_unpaused = true;
-    }
-    if(kernel_getshort(sysentvec + 14) == 0xffff) {
-        kernel_setshort(sysentvec + 14, 0xdeb7);
-        ps5_unpaused = true;
-    }
+  if (opt == NOT_PAUSED) {
+    global_conf.kstuff_pause_opt = NOT_PAUSED;
+    const bool ps4_unpaused = ps4_hooks.resume(reader(sysentvec_ps4), writer(sysentvec_ps4));
+    const bool ps5_unpaused = ps5_hooks.resume(reader(sysentvec), writer(sysentvec));
 
     if(notify_user){
         if (ps5_unpaused && ps4_unpaused) {
@@ -507,49 +649,44 @@ void pause_resume_kstuff(KstuffPauseStatus opt, bool notify_user)
            notify("[Kstuff] PS5 sysentvec unpaused");
         else if(ps4_unpaused)
            notify("[Kstuff] PS4 sysentvec unpaused");
-    } 
-  }
-  else if (opt == PS5_ONLY) // pause ps5 only
-  {
-    if(kernel_getshort(sysentvec_ps4 + 14) != 0xffff) {
-        kernel_setshort(sysentvec_ps4 + 14, 0xffff);
-      
-        if(notify_user)
-           notify("[Kstuff] PS4 sysentvec paused");
-      } 
-  }
-  else if (opt == PS4_ONLY) // pause ps4 only
-  {
-    if(kernel_getshort(sysentvec + 14) != 0xffff) {
-        kernel_setshort(sysentvec + 14, 0xffff);
-
-        if(notify_user)
-           notify("[Kstuff] PS5 sysentvec paused");
-      } 
-  }
-  else if (opt == BOTH_PAUSED) // pause both
-  {
-    kernel_setshort(sysentvec + 14, 0xffff);
-    kernel_setshort(sysentvec_ps4 + 14, 0xffff);
-
-    if (notify_user) {
-        if (global_conf.overlay_kstuff) {
-            CreateGameWidget(CREATE_KSTUFF_DISABLED);
-            global_conf.overlay_kstuff_active = true;
-        }
-		else
-            notify("[Kstuff] both sysentvec paused");
-    } 
-      
+    }
+    return;
   }
 
+  // PS5_ONLY keeps the PS5 hooks and pauses the PS4 ones, PS4_ONLY the reverse.
+  bool paused = true;
+  if (opt == PS5_ONLY || opt == BOTH_PAUSED)
+    paused = ps4_hooks.pause(reader(sysentvec_ps4), writer(sysentvec_ps4)) && paused;
+  if (opt == PS4_ONLY || opt == BOTH_PAUSED)
+    paused = ps5_hooks.pause(reader(sysentvec), writer(sysentvec)) && paused;
+
+  if (!paused) {
+    global_conf.kstuff_pause_opt = NOT_PAUSED;
+    if (notify_user)
+      notify("[Kstuff] this kstuff version cannot be paused");
+    return;
+  }
+
+  global_conf.kstuff_pause_opt = opt;
+  if (notify_user) {
+    if (opt == PS5_ONLY)
+      notify("[Kstuff] PS4 sysentvec paused");
+    else if (opt == PS4_ONLY)
+      notify("[Kstuff] PS5 sysentvec paused");
+    else if (global_conf.overlay_kstuff) {
+      CreateGameWidget(CREATE_KSTUFF_DISABLED);
+      global_conf.overlay_kstuff_active = true;
+    }
+    else
+      notify("[Kstuff] both sysentvec paused");
+  }
 }
 
 void* kstuff_pause_thread(void* arg){
     sleep(2);
     sleep(global_conf.pause_kstuff_on_open_secs);
 
-    if(!if_exists("/user/data/etaHEN/no_kstuff") && !if_exists("/usb0/etaHEN/no_kstuff")){
+    if(global_conf.kstuff_autoload && !if_exists("/usb0/etaHEN/no_kstuff")){
         pause_resume_kstuff(BOTH_PAUSED, true);
     }
     return nullptr;
@@ -716,7 +853,7 @@ bool Toggle_Devkit_Panel(int pot) {
            return false;
         }
     
-        GetIfList = (int (*)(SceNetIfName name, MonoArray * ifListArray, int n))DetourFunction(Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Net", "GetIfList", 3), (void*)&Hook_GetIfList);
+        InstallHook(GetIfList, Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Net", "GetIfList", 3), (void*)&Hook_GetIfList);
         if (!GetIfList) {
             notify("Failed to detour Func GetIfList");
             return false;
@@ -739,7 +876,7 @@ bool Toggle_Devkit_Panel(int pot) {
         }
 
 
-        getIpMacHost = (MonoString * (*)(uint64_t inst, SceNetIfName name))DetourFunction(Get_Address_of_Method(ReactNativeShellApp_image, "ReactNative.Components.ShellUI.HomeUI", "DebugInfoView", "getIpMacHost", 1), (void*)&Hook_getIpMacHost);
+        InstallHook(getIpMacHost, Get_Address_of_Method(ReactNativeShellApp_image, "ReactNative.Components.ShellUI.HomeUI", "DebugInfoView", "getIpMacHost", 1), (void*)&Hook_getIpMacHost);
         if (!getIpMacHost) {
             notify("Failed to detour Func getIpMacHost");
             return false;
@@ -769,17 +906,17 @@ bool Start_Kit_Hooks() {
         return false;
     }
 
-    if(if_exists("/system_tmp/actipatched")){
+    //if(if_exists("/system_tmp/actipatched")){
        void* unused = DetourFunction(Get_Address_of_Method(KernelSysWrapper_img, "Sce.Vsh", "KernelSysWrapperSbl", "DevActGetRemainingTime", 1), (void*)&DevActGetRemainingTime);
        if (!unused) {
            notify("Failed to detour Func DevActGetRemainingTime");
            return false;
        }
-    }
+    //}
 
 
 
-    PupExpirationGetStatus = (int (*)(PupStatus & status, uint32_t & time))DetourFunction(Get_Address_of_Method(KernelSysWrapper_img, "Sce.Vsh", "KernelSysWrapperSbl", "PupExpirationGetStatus", 2), (void*)&PupExpirationGetStatus_hook);
+    InstallHook(PupExpirationGetStatus, Get_Address_of_Method(KernelSysWrapper_img, "Sce.Vsh", "KernelSysWrapperSbl", "PupExpirationGetStatus", 2), (void*)&PupExpirationGetStatus_hook);
     if (!PupExpirationGetStatus) {
         notify("Failed to detour Func PupExpirationGetStatus");
         return false;
@@ -794,7 +931,7 @@ bool Start_Kit_Hooks() {
 
 
 #if SHELL_DEBUG == 1
-    GetHwSerialNumber = (int (*)(MonoArray * serial))DetourFunction(Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Kernel", "GetHwSerialNumber", 1), (void*)&Hook_GetHwSerialNumber);
+    InstallHook(GetHwSerialNumber, Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Kernel", "GetHwSerialNumber", 1), (void*)&Hook_GetHwSerialNumber);
     if (!GetHwSerialNumber) {
         notify("Failed to detour Func GetHwSerialNumber");
         return false;
@@ -803,7 +940,7 @@ bool Start_Kit_Hooks() {
 
   //GetManufacturingMode
 
-    GetHwModelName = (int (*)(MonoArray * serial))DetourFunction(Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Kernel", "GetHwModelName", 1), (void*)&Hook_GetHwModelName);
+    InstallHook(GetHwModelName, Get_Address_of_Method(SysBridge_img, "Sce.Vsh.SysBridge", "Kernel", "GetHwModelName", 1), (void*)&Hook_GetHwModelName);
     if (!GetHwModelName) {
         notify("Failed to detour Func GetHwModelName");
         return false;
@@ -818,7 +955,7 @@ bool Start_Kit_Hooks() {
         return false;
     }
 
-    getIpMacHost = (MonoString * (*)(uint64_t inst, SceNetIfName name))DetourFunction(Get_Address_of_Method(ReactNativeShellApp_image, "ReactNative.Components.ShellUI.HomeUI", "DebugInfoView", "getIpMacHost", 1), (void*)&Hook_getIpMacHost);
+    InstallHook(getIpMacHost, Get_Address_of_Method(ReactNativeShellApp_image, "ReactNative.Components.ShellUI.HomeUI", "DebugInfoView", "getIpMacHost", 1), (void*)&Hook_getIpMacHost);
     if (!getIpMacHost) {
         notify("Failed to detour Func getIpMacHost");
         return false;
@@ -967,10 +1104,7 @@ void ParseCheatID(const char* id, char* tid, int* cheat_id)
 //
 void UpdateImposeStatusFlag_hook(MonoObject* scene, MonoObject* frontActiveScene)
 {
-    if(!frontActiveScene || !scene) {
-        shellui_log("Scene or frontActiveScene is null, returning...");
-        return;
-    }
+    // Never swallow the call: the home screen also makes it with no front scene.
     if (!is_remote_play && IsRunningConfirmRegistLoop)
     {
         StopConfirmRegistLoop();
@@ -985,16 +1119,46 @@ void UpdateImposeStatusFlag_hook(MonoObject* scene, MonoObject* frontActiveScene
         is_remote_play = false; 
     }
 
-    UpdateImposeStatusFlag_Orig(scene, frontActiveScene);
+    [[clang::musttail]] return UpdateImposeStatusFlag_Orig(scene, frontActiveScene);
+}
+
+static std::string url_escape_path(const std::string& path) {
+    std::string out;
+    for (const unsigned char c : path) {
+        if (isalnum(c) || strchr("/-_.~", c)) {
+            out += static_cast<char>(c);
+        } else {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%%%02X", c);
+            out += hex;
+        }
+    }
+    return out;
+}
+
+// The running process of a payload etaHEN launched, or -1. The key matches
+// hen_payload_elf_key_from_name(): the file name without ".elf".
+static int running_payload_pid(const std::string& file_name) {
+    const std::string key = file_name.substr(0, file_name.rfind(".elf")).substr(0, 63);
+    char path[256];
+    if (key.empty() || !hen_system_tmp_pid_path(path, sizeof(path), key.c_str()))
+        return -1;
+
+    int pid = -1;
+    std::ifstream file(path);
+    char name[32];
+    if (!(file >> pid) || pid <= 1 || sceKernelGetProcessName(pid, name) < 0)
+        return -1;
+    return pid;
 }
 
 void* load_plugin_thread(void* args) {
     Plugins *plugin = (Plugins*)args;
 
-    notify("Loading Plugin %s ...", plugin->path.c_str());
+    notify("Loading %s ...", plugin->name.c_str());
     IPC_Client& util_ipc = IPC_Client::getInstance(true);
-    if (util_ipc.LaunchPlugin(plugin->path, plugin->tid) != IPC_Ret::NO_ERROR) {
-        notify("Failed to launch plugin %s (%s)", plugin->path.c_str(), plugin->tid.c_str());
+    if (util_ipc.LaunchPayload(plugin->path, plugin->tid) != IPC_Ret::NO_ERROR) {
+        notify("Failed to launch %s", plugin->name.c_str());
     }
 
     delete plugin;
@@ -1009,8 +1173,9 @@ void* store_install_thread(void* args) {
         return nullptr;
     }
     install_thread_in_progress = true;
-    IPC_Client& main_ipc = IPC_Client::getInstance(false);
-    shellui_log("Ret: 0x%X", main_ipc.DownloadTheStore());
+    // util shows the result notification
+    IPC_Client& util_ipc = IPC_Client::getInstance(true);
+    shellui_log("Homebrew Store install request ret: %d", static_cast<int>(util_ipc.DownloadTheStore()));
     install_thread_in_progress = false;
     pthread_exit(nullptr);
     return nullptr;
@@ -1071,6 +1236,277 @@ void* kstuff_download_thread(void* args) {
     return nullptr;
 }
 
+void* submit_problem_thread(void* args) {
+    std::string* message = static_cast<std::string*>(args);
+    if (IPC_Client::getInstance(true).SubmitProblem(*message) != IPC_Ret::NO_ERROR) {
+        notify("The problem report could not be sent\nThe etaHEN utility daemon did not answer");
+    }
+    delete message;
+    pthread_exit(nullptr);
+    return nullptr;
+}
+
+#pragma region ITSJOKERZZ PLUGIN LOADER CODE 
+
+void ensure_pluginldr_ini_exists() {
+    const char *path = "/user/data/etaHEN/plugins/apps/plugins.ini";
+    FILE *f = fopen(path, "r");
+    if (f) { fclose(f); return; }
+
+    f = fopen(path, "w");
+    if (!f) return;
+
+    fprintf(f,
+        "; Semi-colons as well as # can be used for commenting lines.\n"
+        "; [DEFAULT] ; The default header entries are loaded for all apps.\n"
+        "; /data/etaHEN/plugins/apps/plugin.sprx ; path is not limited!\n\n"
+        "; [CUSA00001] ; This will load when toggled for this title ID.\n"
+        "; /data/etaHEN/plugins/apps/plugin.sprx\n\n"
+        "; [CUSA00002] ; This will autoload when title ID is launched.\n"
+        "; /data/plugin.sprx?autoload ; ?autoload prefix with enable.\n\n"
+        "; You can also allow an SPRX to load on multiple title IDs.\n"
+        "; [CUSA00003]\n"
+        "; [CUSA00004]\n"
+        "; /mnt/usb0/plugin.sprx\n");
+
+    fclose(f);
+}
+
+int parse_pluginldr_ini_file(proc_list_t &plist) {
+    ensure_pluginldr_ini_exists();
+    const char *path = "/user/data/etaHEN/plugins/apps/plugins.ini";
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+
+    char line[512];
+    std::vector<std::string> current_sections; 
+
+    while (fgets(line, sizeof(line), f)) {
+        char *s = line;
+
+        if ((unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+            memmove(s, s + 3, strlen(s + 3) + 1);
+
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') 
+            ++s;
+        
+        if (!*s || *s == ';' || *s == '#')
+            continue;
+
+        if (s[0] == '[') {
+            char *end_bracket = strchr(s, ']');
+            if (!end_bracket) 
+                continue;
+
+            current_sections.push_back(std::string(s + 1, end_bracket - s - 1));
+        } else {
+            bool is_autoload = false;
+            
+            char *comment_start = strpbrk(s, ";#");
+            if (comment_start) 
+                *comment_start = '\0'; 
+
+            char *end = s + strlen(s) - 1;
+            while (end > s && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) --end;
+            *(end + 1) = '\0';
+
+            if (*s) {
+                std::string path_str(s);
+
+                const std::string suffix = "?autoload";
+                if (path_str.size() >= suffix.size() && 
+                    path_str.compare(path_str.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    
+                    is_autoload = true;
+                    path_str.erase(path_str.size() - suffix.size());
+                }
+
+                const auto &sections = current_sections.empty() ? 
+                    std::vector<std::string>{"DEFAULT"} : current_sections;
+
+                for (const auto &section : sections)
+                    plist.get_or_create_for_path(section, &path_str, is_autoload);
+
+                current_sections.clear();
+            }
+        }
+    }
+
+    fclose(f);
+    
+    return plist.entries.empty() ? -1 : 0;
+}
+
+struct remote_executor
+{
+    pid_t target_pid;
+    uint32_t libkernel_handle = 0;
+    bool is_attached = false;
+
+    remote_executor(pid_t pid) : target_pid(pid)
+    {
+        is_attached = (pt_attach(target_pid) == 0);
+        if (is_attached)
+            kernel_dynlib_handle(target_pid, "libkernel.sprx", &libkernel_handle);
+    }
+
+    ~remote_executor()
+    {
+        if (is_attached)
+            pt_detach(target_pid, 0);
+    }
+
+    int execute_call(const char *symbol_name, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0, uint64_t a6 = 0)
+    {
+        if (!is_attached || !libkernel_handle)
+            return -1;
+
+        intptr_t fn_addr = kernel_dynlib_dlsym(target_pid, libkernel_handle, symbol_name);
+        if (!fn_addr)
+            return -1;
+
+        return static_cast<int>(pt_call3(target_pid, fn_addr, a1, a2, a3, a4, a5, a6));
+    }
+};
+
+struct remote_memory_block
+{
+    pid_t target_pid;
+    intptr_t address = -1;
+    size_t block_size;
+
+    remote_memory_block(pid_t pid, size_t size) : target_pid(pid), block_size(size)
+    {
+        address = pt_mmap(target_pid, 0, block_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+
+    remote_memory_block(remote_memory_block &&other) noexcept
+        : target_pid(other.target_pid), address(other.address), block_size(other.block_size)
+    {
+        other.address = -1;
+    }
+
+    ~remote_memory_block()
+    {
+        if (address >= 0)
+            pt_munmap(target_pid, address, block_size);
+    }
+
+    static remote_memory_block from_string(pid_t pid, const char *str, size_t size = 0x4000)
+    {
+        remote_memory_block block(pid, size);
+        if (block.is_valid())
+            pt_copyin(pid, str, block.address, strlen(str) + 1);
+
+        return block;
+    }
+
+    bool is_valid() const { return address >= 0; }
+    remote_memory_block(const remote_memory_block &) = delete;
+    remote_memory_block &operator=(const remote_memory_block &) = delete;
+};
+
+std::string get_filename_from_path(const std::string &full_path)
+{
+  const size_t last_slash = full_path.find_last_of("/\\");
+  return (last_slash == std::string::npos) ? full_path : full_path.substr(last_slash + 1);
+}
+
+bool is_prx_loaded_remote(pid_t pid, const std::string &full_path, uint64_t *out_handle)
+{
+  std::string filename = get_filename_from_path(full_path);
+  uint32_t handle = 0;
+  if (kernel_dynlib_handle(pid, filename.c_str(), &handle) != 0)
+    return false;
+
+  if (out_handle)
+    *out_handle = handle;
+
+  return handle > 0;
+}
+
+int unload_prx_remote(pid_t pid, uint64_t handle)
+{
+  if (handle <= 0)
+    return -1;
+
+  remote_executor executor(pid);
+  return executor.execute_call("sceKernelStopUnloadModule", handle);
+}
+
+int unload_prx_remote(pid_t pid, const char *prx_path)
+{
+  uint64_t handle = 0;
+  if (!is_prx_loaded_remote(pid, prx_path, &handle))
+    return -1;
+
+  return unload_prx_remote(pid, handle);
+}
+
+int load_prx_remote(pid_t pid, const char *prx_path)
+{
+  uint64_t existing_handle = 0;
+  if (is_prx_loaded_remote(pid, prx_path, &existing_handle))
+    return static_cast<int>(existing_handle);
+
+  remote_executor executor(pid);
+  if (!executor.is_attached)
+    return -1;
+
+  auto path_buffer = remote_memory_block::from_string(pid, prx_path);
+  if (!path_buffer.is_valid())
+    return -1;
+
+  return executor.execute_call("sceKernelLoadStartModule", path_buffer.address);
+}
+
+int call_plugin_function(pid_t pid, const char *prx_path, const char *func_name)
+{
+  uint64_t handle = 0;
+  if (!is_prx_loaded_remote(pid, prx_path, &handle))
+    return -1;
+
+  remote_executor executor(pid);
+  if (!executor.is_attached)
+    return -1;
+
+  intptr_t func_addr = kernel_dynlib_dlsym(pid, (uint32_t)handle, func_name);
+  if (!func_addr)
+    return -1;
+
+  return static_cast<int>(pt_call3(pid, func_addr, 0, 0, 0, 0, 0, 0));
+}
+
+int plugin_start_remote(pid_t pid, const char *prx_path)
+{
+  return call_plugin_function(pid, prx_path, "plugin_start");
+}
+
+int plugin_stop_remote(pid_t pid, const char *prx_path)
+{
+  return call_plugin_function(pid, prx_path, "plugin_stop");
+}
+
+bool loadStart_plugin_remote(pid_t pid, const char* prx_path)
+{
+    int handle = load_prx_remote(pid, prx_path);
+    if (handle <= 0) 
+        return false;
+
+    plugin_start_remote(pid, prx_path);
+    
+    return handle > 0;
+}
+
+bool unloadStop_plugin_remote(pid_t pid, const char* prx_path)
+{
+    int stop_result = plugin_stop_remote(pid, prx_path);
+    int unload_result = unload_prx_remote(pid, prx_path);
+    return (stop_result == 0 && unload_result == 0);
+}
+
+#pragma endregion
+
 int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
 {
     bool& FTP = global_conf.FTP;
@@ -1102,8 +1538,9 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
         "id_delete_kstuff"
     };
 
-
-    // shellui_log("OnPress_Hook: %p, %p, %p", Instance, element, e);
+#if SHELL_DEBUG==1
+shellui_log("[LM HOOK] OnPress_Hook: %p, %p, %p", Instance, element, e);
+#endif
     if (!Instance || !element)
     {
 #if SHELL_DEBUG==1
@@ -1335,17 +1772,23 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
         global_conf.pause_kstuff_on_open_secs = atol(value.c_str());
     }
     else if (id == "id_kstuff_autoload") {
-       // if(atoi(value.c_str()) == if_exists("/user/data/etaHEN/no_kstuff")) {
-		//	return oOnPress(Instance, element, e);
-		//}
-        if(atol(value.c_str())){
-			unlink("/user/data/etaHEN/no_kstuff");
+        global_conf.kstuff_autoload = atol(value.c_str()) != 0;
+        if(global_conf.kstuff_autoload){
             notify("Kstuff will be loaded on next boot");
         }
         else{
-            touch_file("/user/data/etaHEN/no_kstuff");
             notify("Kstuff will NOT be loaded on next boot");
 		}
+    }
+    else if (id == "id_submit_problem") {
+        std::string* message = new std::string(value);
+        pthread_t thr;
+        if (pthread_create(&thr, nullptr, submit_problem_thread, message) == 0) {
+            pthread_detach(thr);
+        }
+        else {
+            delete message;
+        }
     }
     else if (id == "id_delete_kstuff") {
        unlink("/user/data/etaHEN/kstuff.elf");
@@ -1357,7 +1800,7 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
     else if (id == "id_auto_eject") {
         global_conf.auto_eject_disc = atol(value.c_str());
     }
-      else if (id.rfind("id_plugin") != std::string::npos)
+    else if (id.rfind("id_plugin") != std::string::npos)
     {
         if (!plugins_list.empty())
         {
@@ -1365,48 +1808,11 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
             {
                 if (plugin.id == id)
                 {
-                    int pid = -1;
-                    if(plugin.tid.rfind(".elf") != std::string::npos && (pid = sceSystemServiceGetAppId(plugin.tid.c_str())) > 0){
-                        IPC_Client::getInstance(false).ForceKillPID(pid);
-                        notify("killed payload %s", plugin.tid.c_str());
-                        break;
-                    }
-                    char pbuf[256];
-                    snprintf(pbuf, sizeof(pbuf), "/system_tmp/%s.PID", plugin.tid.c_str());
-
-                    int f = open(pbuf, O_RDONLY);
-                    if (f >= 0)
-                    {
-                        char t[32];
-                        int r = read(f, t, sizeof(t) - 1);
-                        close(f);
-                        if (r > 0)
-                        {
-                            t[r] = 0;
-                            pid = atoi(t);
-                        }
-                    }
-
-                    if (pid > 0)
-                    {
-                        char name[32];
-                        if (sceKernelGetProcessName(pid, name) < 0)
-                        {
-                            shellui_log("Stale plugin PID file detected for %s, removing", plugin.tid.c_str());
-                            unlink(pbuf);
-                            pid = -1;
-                        }
-                    }
-
+                    const int pid = running_payload_pid(plugin.tid);
                     if (pid > 0 && atol(value.c_str()) == 0)
                     {
                         shellui_log("killing pid: 0x%X", pid);
                         IPC_Client::getInstance(false).ForceKillPID(pid);
-
-                        if (plugin.tid == "XMLS00001")
-                            unlink("/system_tmp/patch_plugin");
-
-                        unlink(pbuf);
 
                         notify("%s killed", plugin.tid.c_str());
                         break;
@@ -1417,54 +1823,10 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
                         shellui_log("Plugin %s not running", plugin.tid.c_str());
                         auto plugin_info = new Plugins(plugin);
                         pthread_create(&thr, nullptr, load_plugin_thread, (void *)plugin_info);
+                        pthread_detach(thr);
                     }
                 }
             }
-        }
-    }
-    else if (is_cust_pkg) {
-        if (custom_pkg_list.empty()) {
-            return oOnPress(Instance, element, e);
-        }
-        for (auto selected_pkgs : custom_pkg_list) {
-            if (selected_pkgs.id == id) {
-#if SHELL_DEBUG==1
-                shellui_log("[Clicked %s] %s path: %s", selected_pkgs.id.c_str(), selected_pkgs.name.c_str(), selected_pkgs.shellui_path.c_str());
-#endif
-                std::string dl_url;
-                if (is_6xx)
-                    dl_url = "http://127.0.0.1:12800" + selected_pkgs.path;
-                else
-                    dl_url = (selected_pkgs.path.rfind("/data") != std::string::npos) ? selected_pkgs.shellui_path : selected_pkgs.path;
-
-                playgo_info_t playgoinfo = {};
-                pkg_info_t pkginfo = {};
-                pkg_metadata_t metainfo;
-                metainfo.playgo_scenario_id = "";
-                metainfo.content_name = "";
-                metainfo.content_id = "";
-                metainfo.icon_url = "";
-                metainfo.ex_uri = "";
-                metainfo.uri = dl_url.c_str();
-                
-
-                // msgok(MSG_DIALOG::NORMAL, "trying InstallByPackage");
-				shellui_log("Installing package from: %s", metainfo.uri);
-                int num = sceAppInstUtilInstallByPackage(&metainfo, &pkginfo, &playgoinfo);
-                if (num != 0) {
-					notify("Failed to install %s\nError: 0x%X\nis DPIv2 enabled???", selected_pkgs.name.c_str(), num);
-                }
-                else
-                {
-                    notify("%s installation started successfully", selected_pkgs.name.c_str());
-                }
-            }
-        }
-    }
-    else if (is_game) {
-        if(IPC_Client::getInstance(true).Launch_Game_By_ID(id) && global_conf.pause_kstuff_on_open){
-            pthread_t thread;
-            pthread_create(&thread, nullptr, kstuff_pause_thread, nullptr);
         }
     }
     else if (id.rfind("id_auto_plugin") != std::string::npos) {
@@ -1489,6 +1851,133 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
 			}
 		}
 	}
+    else if (id.rfind("id_app_plugin") != std::string::npos)
+    {
+   		if (!app_list.empty()) {
+
+            proc_list_t plist;
+            parse_pluginldr_ini_file(plist); 
+            
+            int bigAppId;
+            Get_Running_App_TID(running_tid, bigAppId);
+            
+            int pid = find_pid(running_tid.c_str(), false, true, true);
+            
+            auto sanitize_path = [](const std::string &path) -> std::string
+            {
+                std::string result = path;
+                const std::string target = "/user/data/";
+                size_t pos = result.find(target);
+              
+                if (pos != std::string::npos)
+                    result.erase(pos, 5);
+
+                return result;
+            };
+
+            for (auto plugin : app_list) {
+                if (plugin.id == id) {
+                    if (!is_current_game_open)
+                    {
+                        notify("The Game is not running, to activate plugins launch the game first");
+                        return oOnPress(Instance, element, e);
+                    }
+                    
+                    if (pid == -1)
+                        return oOnPress(Instance, element, e);
+                        
+                    const std::string plugin_sanitized = sanitize_path(plugin.shellui_path);
+
+                    for (const auto &entry : plist.entries)
+                    {
+                        if (entry.prx_paths.empty())
+                            continue;
+                            
+                        bool load_for_this_title = false;
+                        
+                        if (entry.proc_names.size() == 1 && entry.proc_names[0] == "DEFAULT") 
+                            load_for_this_title = true;
+                        else if (entry.proc_names.size() == 1) 
+                            load_for_this_title = (entry.proc_names[0] == running_tid);
+                        else 
+                            load_for_this_title = std::find(entry.proc_names.begin(), entry.proc_names.end(), running_tid) != entry.proc_names.end();
+
+                        if (!load_for_this_title)
+                            continue;
+
+                        for (const auto &prx : entry.prx_paths)
+                        {
+                            std::string sanitized_prx = sanitize_path(prx);
+                            
+                            if (sanitized_prx != plugin_sanitized)
+                                continue;
+                                
+                            if (is_prx_loaded_remote(pid, sanitized_prx))
+                            {
+                                unloadStop_plugin_remote(pid, sanitized_prx.c_str());
+                                return oOnPress(Instance, element, e);
+                            }
+                            
+                            if (!loadStart_plugin_remote(pid, sanitized_prx.c_str()))
+                                {
+                                    return oOnPress(Instance, element, e);
+                                    notify("failed to load plugin!");
+                                }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else if (is_cust_pkg) {
+        if (custom_pkg_list.empty()) {
+            return oOnPress(Instance, element, e);
+        }
+        for (auto selected_pkgs : custom_pkg_list) {
+            if (selected_pkgs.id == id) {
+                if (is_6xx && !global_conf.DPI_v2) {
+                    notify("Turn on Direct Package Installer V2 in the Services menu first");
+                    break;
+                }
+#if SHELL_DEBUG==1
+                shellui_log("[Clicked %s] %s path: %s", selected_pkgs.id.c_str(), selected_pkgs.name.c_str(), selected_pkgs.shellui_path.c_str());
+#endif
+                std::string dl_url;
+                if (is_6xx)
+                    dl_url = "http://127.0.0.1:12800" + url_escape_path(selected_pkgs.path);
+                else
+                    dl_url = (selected_pkgs.path.rfind("/data") != std::string::npos) ? selected_pkgs.shellui_path : selected_pkgs.path;
+
+                playgo_info_t playgoinfo = {};
+                pkg_info_t pkginfo = {};
+                pkg_metadata_t metainfo;
+                metainfo.playgo_scenario_id = "";
+                metainfo.content_name = "";
+                metainfo.content_id = "";
+                metainfo.icon_url = "";
+                metainfo.ex_uri = "";
+                metainfo.uri = dl_url.c_str();
+                
+
+                // msgok(MSG_DIALOG::NORMAL, "trying InstallByPackage");
+				shellui_log("Installing package from: %s", metainfo.uri);
+                int num = sceAppInstUtilInstallByPackage(&metainfo, &pkginfo, &playgoinfo);
+                if (num != 0) {
+					notify("Failed to install %s\nError: 0x%X", selected_pkgs.name.c_str(), num);
+                }
+                else
+                {
+                    notify("%s installation started successfully", selected_pkgs.name.c_str());
+                }
+            }
+        }
+    }
+    else if (is_game) {
+        if(IPC_Client::getInstance(true).Launch_Game_By_ID(id) && global_conf.pause_kstuff_on_open){
+            pthread_t thread;
+            pthread_create(&thread, nullptr, kstuff_pause_thread, nullptr);
+        }
+    }
     else if (id.rfind("id_cheat_") != std::string::npos) {
         if(!is_current_game_open){
             notify("The Game is not running, to activate cheats launch the game first");
@@ -1671,11 +2160,8 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
             return oOnPress(Instance, element, e);
         }
         global_conf.debug_legacy_cmd_server = !global_conf.debug_legacy_cmd_server;
-
-        if (IPC_Client::getInstance(true).ToggleSetting(BREW_UTIL_TOGGLE_LEGACY_CMD_SERVER, global_conf.debug_legacy_cmd_server) != IPC_Ret::NO_ERROR) {
-            notify(global_conf.debug_legacy_cmd_server ? "cmd Failed to Start ..." : "CMD Server Failed to Stop ...");
-            global_conf.debug_legacy_cmd_server = !global_conf.debug_legacy_cmd_server;
-        }//
+        // The daemon starts or stops the server when it reloads config.ini
+        reload_main_settings = true;
     }
     else if (id == "id_activate_dumper") {
         int dump_option = atoi(value.c_str());
@@ -1730,28 +2216,35 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
         }
         FTP_Dev_Access = !FTP_Dev_Access;
     }
-    else if(id == "id_toolbox_auto_start"){
+    else if (id == "id_toolbox_auto_start"){
         if (atoi(value.c_str()) == global_conf.toolbox_auto_start) {
             shellui_log("toolbox Access already %s", global_conf.toolbox_auto_start ? "Enabled" : "Disabled");
             return oOnPress(Instance, element, e);
         }
         global_conf.toolbox_auto_start = !global_conf.toolbox_auto_start;
-
+        reload_main_settings = true;
     }
-    else if (id == "id_sistro_ps5debug") {
+    else if (id == "id_ps5debug") {
         if (atoi(value.c_str()) == sis_PS5Debug) {
             shellui_log("PS5Debug already %s", sis_PS5Debug ? "Enabled" : "Disabled");
             return oOnPress(Instance, element, e);
         }
       
-        pthread_t thr;
-        pthread_create(&thr, nullptr, load_ps5debug_thr, nullptr);
-        pthread_detach(thr);
+        if(!sis_PS5Debug){
+           pthread_t thr;
+           pthread_create(&thr, nullptr, load_ps5debug_thr, nullptr);
+           pthread_detach(thr);
+        }
 
         sis_PS5Debug = !sis_PS5Debug;
     }
+    else if (id == "id_run_linux") {
+        IPC_Client::getInstance(true).Launch_Linux();
+    }
     else if (id == "id_rest_1") {
-        delay_secs = atol(value.c_str());
+        const long seconds = atol(value.c_str());
+        delay_secs = seconds < 0 ? 0 : seconds > hen::kRestToolboxDelayMaxSeconds ? hen::kRestToolboxDelayMaxSeconds : seconds;
+        reload_main_settings = true;
     }
     else if (id == "id_fan_speed") {
         int &fan_speed = global_conf.fan_threshold;
@@ -1783,7 +2276,8 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
           shellui_log("game_rest_kill already %s", disable_for_rest_mode ? "Enabled" : "Disabled");
           return oOnPress(Instance, element, e);
       }
-      disable_for_rest_mode = !disable_for_rest_mode; //global_conf.disable_toolbox_auto_start_for_rest_mode 
+      disable_for_rest_mode = !disable_for_rest_mode;
+      reload_main_settings = true;
     }
     else if (id == "id_pause_kstuff"){
         if (atoi(value.c_str()) == kstuff_pause_opt) {
@@ -1837,7 +2331,7 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
       }
       global_conf.cheats_shortcut_opt = opt;
   }
-  else if (id == "id_kstuff_shortcut") {
+    else if (id == "id_kstuff_shortcut") {
       if (atoi(value.c_str()) == global_conf.kstuff_shortcut_opt) {
           shellui_log("kstuff_shortcut_opt already %i", global_conf.kstuff_shortcut_opt);
           return oOnPress(Instance, element, e);
@@ -1880,7 +2374,7 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
       }
       global_conf.kstuff_shortcut_opt = opt;
   }
-  else if (id == "id_toolbox_shortcut" ){
+    else if (id == "id_toolbox_shortcut" ){
       if (atoi(value.c_str()) == global_conf.toolbox_shortcut_opt) {
           shellui_log("toolbox_shortcut_opt already %i", global_conf.toolbox_shortcut_opt);
           return oOnPress(Instance, element, e);
@@ -1923,7 +2417,7 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
       }
       global_conf.toolbox_shortcut_opt = opt;
   }
-  else if (id == "id_games_shortcut" ){
+    else if (id == "id_games_shortcut" ){
       if (atoi(value.c_str()) == global_conf.games_shortcut_opt) {
           shellui_log("games_shortcut_opt already %i", global_conf.games_shortcut_opt);
           return oOnPress(Instance, element, e);
@@ -1972,14 +2466,14 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
             shellui_log("ACTIVATING LITE MODE");
             if (plugins_list.empty()) {
                 std::string new_xml_string;
-                generate_plugin_xml(new_xml_string, true); // gen plugin list if its empty to be sure all the plugins are looked at
+                generate_plugin_xml(new_xml_string, 0); // gen plugin list if its empty to be sure all the plugins are looked at
                 if (plugins_list.empty()){
 					         notify("No running plugins to kill");
 			         	}
             }
         
             for (auto plugin : plugins_list) {
-                int pid = sceSystemServiceGetAppId(plugin.tid.c_str());
+                int pid = running_payload_pid(plugin.tid);
                 if (pid > 0) {
                     shellui_log("killing pid: 0x%X", pid);
                     IPC_Client::getInstance(false).ForceKillPID(pid);
@@ -1995,7 +2489,7 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
             pthread_detach(thr);
         }
 		else {
-            if(!if_exists("/user/data/etaHEN/etaHEN.bin")){
+            if(!if_exists("/user/data/etaHEN/etaHEN.bin")){ // shouldnt we also check for *.elf ???
                 notify("/data/etaHEN/etaHEN.bin payload not found, please install it first");
                 return oOnPress(Instance, element, e);
             }
@@ -2016,7 +2510,10 @@ int OnPress_Hook(MonoObject* Instance, MonoObject* element, MonoObject* e)
     if(reload_util_settings){
        IPC_Client::getInstance(true).Reload_Daemon_Settings();
     }
-   // shellui_log("[LM HOOK] OnPress_Hook: Id: %s, Value: %s", id.c_str(), value.c_str());
+
+#if SHELL_DEBUG==1
+shellui_log("[LM HOOK] OnPress_Hook: Id: %s, Value: %s", id.c_str(), value.c_str());
+#endif
 
     return oOnPress(Instance, element, e);
 
@@ -2072,6 +2569,37 @@ MonoString * CxmlUri_Hook(MonoObject * Instance, MonoString * uri) {
 }
 MonoObject* MemoryStream_Instance = nullptr;
 
+
+bool is_plugin_loaded(const char *pbuf, const char *titleID)
+{
+    pid_t pid = -1;
+    int f = open(pbuf, O_RDONLY);
+    if (f < 0)
+        return false; // failed to open, plugin not loaded
+
+    char t[32];
+    int r = read(f, t, sizeof(t) - 1);
+    close(f);
+
+    if (r <= 0)
+        return false;
+
+    t[r] = '\0';
+    pid = atoi(t);
+
+    if (pid <= 0)
+        return false;
+
+    char name[32];
+    if (sceKernelGetProcessName(pid, name) < 0)
+    {
+        unlink(pbuf);
+        return false;
+    }
+
+    return true;
+}
+
 uint64_t GetManifestResourceStream_Hook(uint64_t inst, MonoString* FileName) {
     
     std::string new_xml_string;
@@ -2085,6 +2613,7 @@ uint64_t GetManifestResourceStream_Hook(uint64_t inst, MonoString* FileName) {
     is_debug_settings = (resourceName == debug_settings_xml);
     is_cheats = (resourceName == cheats_xml);
     is_auto_plugin = (resourceName == "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.auto_plugins.xml");
+    is_app_plugin = (resourceName == "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.app_plugins.xml");
   	is_tk_menu = (resourceName == "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.testkit_menu.xml");
     is_hb_loader = (resourceName == "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.hb_loader.xml");
     is_plapps = (resourceName == "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.plapps.xml");
@@ -2109,7 +2638,7 @@ uint64_t GetManifestResourceStream_Hook(uint64_t inst, MonoString* FileName) {
         return GetManifestResourceStream_Original(inst, mono_string_new(Root_Domain, debug_settings_xml.c_str()));
     }
 
-    if (!is_plugin && !is_debug_settings && !is_cheats && !is_auto_plugin && !is_tk_menu && !is_remote_play && !is_hb_loader && !is_plapps && !is_su_menu && !is_custom_pkg) {
+    if (!is_plugin && !is_debug_settings && !is_cheats && !is_auto_plugin && !is_app_plugin && !is_tk_menu && !is_remote_play && !is_hb_loader && !is_plapps && !is_su_menu && !is_custom_pkg) {
         return GetManifestResourceStream_Original(inst, FileName);
     }
 
@@ -2181,15 +2710,6 @@ uint64_t GetManifestResourceStream_Hook(uint64_t inst, MonoString* FileName) {
 
 		    new_xml_string += "\n</setting_list>\n</system_settings>";
     }
-    else if (is_plugin) {
-       // shellui_log("Plugins clicked");
-        if (!plugins_list.empty()) {
-            plugins_list.clear();
-            //shellui_log("Plugins found");
-        }
-        generate_plugin_xml(new_xml_string, true);
-       // shellui_log("Plugins XML: %s", new_xml_string.c_str());
-    }
     else if (is_custom_pkg) {
 
         if (!custom_pkg_list.empty()) {
@@ -2213,14 +2733,30 @@ uint64_t GetManifestResourceStream_Hook(uint64_t inst, MonoString* FileName) {
         generate_cheats_xml(new_xml_string, current_menu_tid, (cheats_shortcut_activated || cheats_shortcut_activated_not_open), cheats_shortcut_activated_not_open);
         cheats_shortcut_activated_not_open = cheats_shortcut_activated = false;
     }
+    else if (is_plugin) {
+       // shellui_log("Plugins clicked");
+        if (!plugins_list.empty()) {
+            plugins_list.clear();
+            //shellui_log("Plugins found");
+        }
+        generate_plugin_xml(new_xml_string, 0);
+       // shellui_log("Plugins XML: %s", new_xml_string.c_str());
+    }
 	else if (is_auto_plugin) {
         if (!auto_list.empty()) {
             auto_list.clear();
            // shellui_log("Plugins found");
         }
-		generate_plugin_xml(new_xml_string, false);
+		generate_plugin_xml(new_xml_string, 1);
 	} 
-  else if (is_remote_play) {
+    else if (is_app_plugin) {
+        if (!app_list.empty()) {
+            app_list.clear();
+           // shellui_log("Plugins found");
+        }
+		generate_plugin_xml(new_xml_string, 2);
+	} 
+    else if (is_remote_play) {
         //shellui_log("Generate remote play XML\n");
         generate_remote_play_xml(new_xml_string);   
   }
@@ -2302,11 +2838,11 @@ int OnPreCreate_Hook(MonoObject* Instance, MonoObject* element) {
         }
     }
 
-
     if (!plugins_list.empty()) {
         for (auto plugin : plugins_list) {
-            if (plugin.id == id) {
-                s_MonoText = mono_string_new(Root_Domain, (sceSystemServiceGetAppId(plugin.tid.c_str()) > 0) ? "1" : "0");
+            if (plugin.id == id) {              
+                const bool loaded = running_payload_pid(plugin.tid) > 0;
+                s_MonoText = mono_string_new(Root_Domain, loaded ? "1" : "0");
             }
         }
     }
@@ -2319,7 +2855,21 @@ int OnPreCreate_Hook(MonoObject* Instance, MonoObject* element) {
             }
         }
     }
-  
+    
+    if (!app_list.empty()) {
+        int bigAppId;
+        Get_Running_App_TID(running_tid, bigAppId);
+        int pid = find_pid(running_tid.c_str(), false, true, true);
+
+        for (auto plugin : app_list) {
+            if (plugin.id == id) {
+                ensure_pluginldr_ini_exists();
+                bool loaded = is_prx_loaded_remote(pid, plugin.shellui_path, nullptr);
+                s_MonoText = mono_string_new(Root_Domain, loaded ? "1" : "0");
+            }
+        }
+    }
+
     if (id == "id_lm_test") {
         s_MonoText = mono_string_new(Root_Domain, "0");
     }
@@ -2345,7 +2895,7 @@ int OnPreCreate_Hook(MonoObject* Instance, MonoObject* element) {
 		s_MonoText = mono_string_new(Root_Domain, global_conf.overlay_ram ? "1" : "0");
     }
     else if (id == "id_kstuff_autoload") {
-		s_MonoText = mono_string_new(Root_Domain, !if_exists("/user/data/etaHEN/no_kstuff") ? "1" : "0");
+		s_MonoText = mono_string_new(Root_Domain, global_conf.kstuff_autoload ? "1" : "0");
     }
     else if (id == "id_enable_kstuff_on_close") {
         s_MonoText = mono_string_new(Root_Domain, global_conf.enable_kstuff_on_close ? "1" : "0");
@@ -2396,7 +2946,7 @@ int OnPreCreate_Hook(MonoObject* Instance, MonoObject* element) {
     else if (id == "id_ftp_dev_access") {
 		    s_MonoText = mono_string_new(Root_Domain, global_conf.ftp_dev_access ? "1" : "0");
  	  }
-    else if (id == "id_sistro_ps5debug") {
+    else if (id == "id_ps5debug") {
 		    s_MonoText = mono_string_new(Root_Domain, global_conf.PS5Debug ? "1" : "0");
 	  }
     else if (id == "id_rest_1") {
@@ -2486,6 +3036,13 @@ void Patch_Main_thread_Check(MonoImage * image_core) {
 #endif
 
 }
+static constexpr const char kHomeTopNavUri[] = "etaHENMU?NavUI=1";
+static constexpr const char kLegacyHomeTopNavUri[] = "etaHENMU?NavUI";
+
+static bool is_home_top_nav_uri(const std::string &uri) {
+  return uri == kHomeTopNavUri || uri == kLegacyHomeTopNavUri;
+}
+
 // Common logic function
 bool handle_uri_boot_common(MonoString* uri, int opt, MonoString* titleIdForBootAction) {
     std::string uri_string = Mono_to_String(uri);
@@ -2540,49 +3097,60 @@ bool handle_uri_boot_common(MonoString* uri, int opt, MonoString* titleIdForBoot
         
         return true; // Signal to redirect
     }
+    else if (is_home_top_nav_uri(uri_string)) {
+#if SHELL_DEBUG==1
+      shellui_log("HomeUI top-nav etaHEN URI detected");
+#endif
+      return true;
+    }
 
     return false; // No redirect needed
   }
   
   bool uri_boot_hook(MonoString* uri, int opt, MonoString* titleIdForBootAction) {
-    if(handle_uri_boot_common(uri, opt, titleIdForBootAction)) {
-        if(global_conf.lite_mode) {
-            // In lite mode, we don't want to handle any shortcuts
-            notify("Lite mode is enabled, shortcuts are disabled");
-            return boot_orig(uri, opt, titleIdForBootAction);
-        }
 
-        std::string uri_string = Mono_to_String(uri);
-        if(uri_string == "etaHEN?Dump") {
-          return boot_orig(mono_string_new(Root_Domain, "pshomeui:navigateToHome?bootCondition=psButton"),  opt, titleIdForBootAction);
-        }
-      // Redirect to debug settings
-      return boot_orig(mono_string_new(Root_Domain, "pssettings:play?mode=settings&function=debug_settings"), opt, titleIdForBootAction);
+    if(handle_uri_boot_common(uri, opt, titleIdForBootAction)) {
+      return boot_orig(
+          mono_string_new(Root_Domain, shellui_debug_settings_toolbox_uri()), opt,
+          titleIdForBootAction);
     }
-    
+
+    // On 11.6+, appdb Debug Settings and other deeplinks must avoid the RN screen.
+    const std::string original_uri = Mono_to_String(uri);
+    const std::string rewritten = shellui_rewrite_debug_settings_route(original_uri);
+    if (rewritten != original_uri) {
+#if SHELL_DEBUG == 1
+      shellui_log("Boot: rewrite debug_settings → old: %s", rewritten.c_str());
+#endif
+      return boot_orig(mono_string_new(Root_Domain, rewritten.c_str()), opt,
+                       titleIdForBootAction);
+    }
+
     return boot_orig(uri, opt, titleIdForBootAction);
   }
   
   bool uri_boot_hook_2(MonoString* uri, int opt) {
+
+    const std::string original_uri = Mono_to_String(uri);
   #if SHELL_DEBUG==1
-    shellui_log("uri_boot_hook_2: %s, opt: %i", Mono_to_String(uri).c_str(), opt);
+    shellui_log("uri_boot_hook_2: %s, opt: %i", original_uri.c_str(), opt);
   #endif
     if(handle_uri_boot_common(uri, opt, nullptr)) {
-      // Redirect to debug settings (no titleId parameter for older fw)
-      if(global_conf.lite_mode) {
-        // In lite mode, we don't want to handle any shortcuts
-        notify("Lite mode is enabled, shortcuts are disabled");
-        return boot_orig_2(uri, opt);
-      }
-
-      std::string uri_string = Mono_to_String(uri);
-      if(uri_string == "etaHEN?Dump") {
-        return boot_orig_2(mono_string_new(Root_Domain, "pshomeui:navigateToHome?bootCondition=psButton"),  opt);
-      }
-
-      return boot_orig_2(mono_string_new(Root_Domain, "pssettings:play?function=debug_settings"),  opt);
+      // Redirect to debug settings (no titleId parameter for older fw).
+      return boot_orig_2(
+          mono_string_new(Root_Domain,
+                          shellui_debug_settings_toolbox_uri_simple()),
+          opt);
     }
-    
+
+    const std::string rewritten = shellui_rewrite_debug_settings_route(original_uri);
+    if (rewritten != original_uri) {
+#if SHELL_DEBUG == 1
+      shellui_log("Boot2: rewrite debug_settings → old: %s", rewritten.c_str());
+#endif
+      return boot_orig_2(mono_string_new(Root_Domain, rewritten.c_str()), opt);
+    }
+
     return boot_orig_2(uri, opt);
   }
 
@@ -2780,7 +3348,7 @@ bool handle_uri_boot_common(MonoString* uri, int opt, MonoString* titleIdForBoot
   
       if (kstuff_sc_activated) {
         //  shellui_log("Kstuff Shortcut Activated");
-        if(if_exists("/user/data/etaHEN/no_kstuff") || if_exists("/usb0/etaHEN/no_kstuff")){
+        if(!global_conf.kstuff_autoload || if_exists("/usb0/etaHEN/no_kstuff")){
             notify("Kstuff auto-start is disabled, shortcut unable to continue...");
             return result;
 		}
@@ -2944,8 +3512,9 @@ int LaunchApp(MonoString* titleId, uint64_t* args, int argsSize, LaunchAppParam 
       #if SHELL_DEBUG == 1
       shellui_log("patch plugin not running .. returning with orig");
       #endif
-	  unsigned int ret = LaunchApp_orig(titleId, args, argsSize, param);
+	  int ret = LaunchApp_orig(titleId, args, argsSize, param);
       if (ret < 0) {
+         shellui_log("LaunchApp %s failed: 0x%X", Mono_to_String(titleId).c_str(), ret);
          #if SHELL_DEBUG == 1
          notify("LaunchApp failed with error code: %d", ret);
          #endif
@@ -2968,8 +3537,9 @@ int LaunchApp(MonoString* titleId, uint64_t* args, int argsSize, LaunchAppParam 
 #endif
   notify("Launching app: %s checking for patches ...", mono_string_to_utf8(titleId));
 
-  unsigned int ret = LaunchApp_orig(titleId, args, argsSize, param);
+  int ret = LaunchApp_orig(titleId, args, argsSize, param);
   if (ret < 0) {
+    shellui_log("LaunchApp %s failed: 0x%X", Mono_to_String(titleId).c_str(), ret);
     #if SHELL_DEBUG == 1
     notify("LaunchApp failed with error code: %d", ret);
     #endif
@@ -3074,6 +3644,139 @@ static std::string extractTIDFromURI(const std::string& url) {
     return std::string(); // Not found
 }
 
+/*
+ * 11.6+ navigation notes (NPXS40008 + Legacy UI3):
+ *
+ *   function=debug_settings     → RN DebugSettingsScreen  (no toolbox XML)
+ *   function=debug_settings_old → DebugSettingsOldScreen → Legacy SettingPage
+ *                                 (GetManifestResourceStream → toolbox XML)
+ *
+ * DO NOT use GoToURI / ItemzLaunchByUri for in-Settings redirects — it relaunches
+ * the RN settings app and drops ps5:settings:main (Back cannot return home).
+ *
+ * Use BootHelper.Boot for in-session navigation:
+ *   main → debug settings old → SettingPage
+ *
+ * Debounce only (short window). A sticky "pending" flag is wrong: UpdateNavigationState
+ * often never reports "DebugSettingsOldScreen" in ToString after a successful open, so
+ * the flag stayed true forever → 2nd GetModel no-ops + skips orig → blank RN page.
+ */
+
+
+/** Ignore duplicate GetModel + UpdateNavigationState within this window. */
+
+/** In-app navigate to legacy DebugSettingsOldScreen (not a full ShellUI re-launch). */
+static void navigate_legacy_debug_settings(const char *reason) {
+  if (within_legacy_nav_debounce()) {
+    shellui_log("[DBG-NAV] debounce skip (%s)", reason);
+    return;
+  }
+
+  MonoDomain *dom = (mono_domain_get ? mono_domain_get() : nullptr);
+  if (!dom)
+    dom = Root_Domain;
+  if (!dom || !mono_string_new) {
+    shellui_log("[DBG-NAV] no domain; fallback GoToURI (%s)", reason);
+    GoToURI(shellui_debug_settings_toolbox_uri_simple());
+    return;
+  }
+
+  MonoString *uri =
+      mono_string_new(dom, shellui_debug_settings_toolbox_uri_simple());
+  if (!uri) {
+    shellui_log("[DBG-NAV] mono_string_new failed; fallback GoToURI (%s)", reason);
+    GoToURI(shellui_debug_settings_toolbox_uri_simple());
+    return;
+  }
+
+  if (boot_orig) {
+    const bool ok = boot_orig(uri, 0, nullptr);
+    shellui_log("[DBG-NAV] BootHelper.Boot(3) → legacy (%s) ret=%d", reason, ok ? 1 : 0);
+    // If BootHelper failed, allow an immediate retry on next GetModel/nav tick.
+    if (!ok)
+      clear_legacy_nav_debounce("Boot(3) failed");
+    return;
+  }
+  if (boot_orig_2) {
+    const bool ok = boot_orig_2(uri, 0);
+    shellui_log("[DBG-NAV] BootHelper.Boot(2) → legacy (%s) ret=%d", reason, ok ? 1 : 0);
+    if (!ok)
+      clear_legacy_nav_debounce("Boot(2) failed");
+    return;
+  }
+
+  shellui_log("[DBG-NAV] BootHelper missing; fallback GoToURI (%s)", reason);
+  GoToURI(shellui_debug_settings_toolbox_uri_simple());
+}
+
+
+void DebugSettings_GetModel_Hook(MonoObject *instance, MonoObject *param,
+                                 MonoObject *promise) {
+
+                                    shellui_log("[DBG-GETMODEL] DebugSettings_GetModel_Hook called %d", shellui_debug_settings_uses_old_route());
+  if (!shellui_debug_settings_uses_old_route()) {
+    if (DebugSettings_GetModel_Orig)
+      DebugSettings_GetModel_Orig(instance, param, promise);
+    return;
+  }
+
+  std::string param_text;
+  std::string page_id;
+
+  if (param && mono_object_get_class) {
+    MonoClass *param_class = mono_object_get_class(param);
+    if (param_class) {
+      MonoDomain *dom = (mono_domain_get ? mono_domain_get() : nullptr);
+      if (!dom)
+        dom = Root_Domain;
+      MonoString *page_key =
+          (dom && mono_string_new) ? mono_string_new(dom, "pageId") : nullptr;
+
+      if (page_key) {
+        MonoObject *page_token = Invoke<MonoObject *>(
+            nullptr, param_class, param, "GetValue", page_key);
+        if (page_token) {
+          MonoClass *token_class = mono_object_get_class(page_token);
+          if (token_class) {
+            MonoString *page_string =
+                Invoke<MonoString *>(nullptr, token_class, page_token, "ToString");
+            if (page_string)
+              page_id = Mono_to_String(page_string);
+          }
+        }
+      }
+
+      MonoString *param_string =
+          Invoke<MonoString *>(nullptr, param_class, param, "ToString");
+      if (param_string)
+        param_text = Mono_to_String(param_string);
+    }
+  }
+
+  if (!page_id.empty())
+    shellui_log("[DBG-GETMODEL] pageId=%s", page_id.c_str());
+  else
+    shellui_log("[DBG-GETMODEL] pageId=<empty>");
+
+  if (!param_text.empty())
+    shellui_log("[DBG-GETMODEL] param=%s", param_text.c_str());
+  else
+    shellui_log("[DBG-GETMODEL] param=<empty>");
+
+  // RN Debug Settings root — open legacy host; skip RN model (blank without data is OK
+  // only if BootHelper actually runs). Never leave a sticky "pending" that blocks later
+  // entries after the user has returned to main.
+  if (page_id == "id_debug_settings" ||
+      param_text.find("id_debug_settings") != std::string::npos) {
+    shellui_log("[DBG-GETMODEL] id_debug_settings → BootHelper legacy");
+    navigate_legacy_debug_settings("GetModel");
+    return;
+  }
+
+  if (DebugSettings_GetModel_Orig)
+    DebugSettings_GetModel_Orig(instance, param, promise);
+}
+
 void createJson_hook(MonoObject* inst, MonoObject* array, MonoString* id, MonoString* label, MonoString* actionUrl, MonoString* actionId, MonoString* messageId, MonoObject* subMenu, bool enable) {
 
     std::string id_str = Mono_to_String(id);
@@ -3101,12 +3804,6 @@ void createJson_hook(MonoObject* inst, MonoObject* array, MonoString* id, MonoSt
         shellui_log("Updated menu titleId: %s", current_menu_tid.c_str());
 #endif
     }
-#if 1
-    if(id_str == "MENU_ID_SAVE_DATA_MANAGEMENT_PS4_MANUAL" || id_str == "MENU_ID_SAVE_DATA_MANAGEMENT_PS5_MANUAL" || (id_str == "MENU_ID_UPDATE_HISTORY" && 0)){
-       createJson(inst, array, mono_string_new(Root_Domain, "MENU_ID_CUST_UPDATES"), mono_string_new(Root_Domain, "★ (Beta) Dump Game/App"), mono_string_new(Root_Domain, "etaHEN?Dump"), actionId, nullptr, subMenu, enable);
-       return;
-    }
-#endif
     if(id_str == "MENU_ID_CHECK_PATCH"){  
       //createJson_hook: 8815fec90 id: MENU_ID_CHECK_PATCH, label: , actionUrl: pspatchcheck:check-for-update?titleid=CUSA01127, actionId: , messageId: msgid_check_update
         createJson(inst, array, mono_string_new(Root_Domain, "MENU_ID_CHEATS"), mono_string_new(Root_Domain, "★ etaHEN Cheats"), mono_string_new(Root_Domain, "etaHEN?Cheats_not_open"), actionId, nullptr, subMenu, enable);
@@ -3122,25 +3819,100 @@ void createJson_hook(MonoObject* inst, MonoObject* array, MonoString* id, MonoSt
     createJson(inst, array, id, label, actionUrl, actionId, messageId, subMenu, enable);
 }
 
-void Terminate() {
-    shellui_log("******************************\nShellUI is exiting\n*****************************");
-    shellui_log("Sending Action");
-    IPC_Client& main_ipc = IPC_Client::getInstance(false);
-    if(global_conf.game_rest_kill) {
-	    	shellui_log("Killing Game");
+std::atomic<bool> g_home_screen_exiting{false};
+static std::atomic<int> g_hooks_removed{0};
+static std::atomic<int> g_hooks_installed{0};
+static std::atomic<bool> g_exit_kills_done{false};
+
+static void* exit_kills_thread(void*) {
+    if (global_conf.game_rest_kill) {
+        shellui_log("Killing Game");
         int pid = find_pid("NA", false, true);
-        if(pid > 0)
-           main_ipc.ForceKillPID(pid);
+        if (pid > 0)
+            IPC_Client::getInstance(false).ForceKillPID(pid);
     }
-    //dont send the command if the util is already dead
-    if(global_conf.util_rest_kill) {
+    if (global_conf.util_rest_kill) {
         shellui_log("Killing Util");
         KillAllWithName("Utility", SIGKILL);
     }
-    else {
-        IPC_Client& ipc = IPC_Client::getInstance(true);
-        ipc.SendRestModeAction();
-    }
-    pause_resume_kstuff(NOT_PAUSED, true);
-    oTerminate();
+    g_exit_kills_done = true;
+    return nullptr;
 }
+
+static std::atomic<bool> g_exit_recorded{false};
+
+/* A line in this file survives a failed power-off, unlike klog. */
+static void record_exit_step(const char* step, int ms) {
+    const int fd = open("/user/data/etaHEN/etaHEN_poweroff.log",
+                        O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0)
+        return;
+    struct timespec now {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    char line[128];
+    const int n = snprintf(line, sizeof(line), "[%lld] home screen: %s (+%d ms)\n",
+                           static_cast<long long>(now.tv_sec), step, ms);
+    (void)write(fd, line, n);
+    (void)fsync(fd);
+    close(fd);
+}
+
+/* One line a second until the process is gone, so the log shows when that was. */
+static void* exit_watch_thread(void*) {
+    char first[64];
+    snprintf(first, sizeof(first), "closing, %d of %d hooks removed",
+             g_hooks_removed.load(), g_hooks_installed.load());
+    record_exit_step(first, 0);
+    g_exit_recorded = true;
+    for (int second = 1; second <= 15; ++second) {
+        const time_t before = time(nullptr);
+        sleep(1);
+        /* The console slept in between: this was rest mode, leave it alone. */
+        if (time(nullptr) - before > 5)
+            return nullptr;
+        record_exit_step("still running", second * 1000);
+    }
+    return nullptr;
+}
+
+void record_home_screen_note(const char* note) { record_exit_step(note, 0); }
+
+/*
+ * Called when the daemon reports that the home screen is about to close, some
+ * seconds before it does. Must not depend on the daemons: they are stopping, and
+ * one reply can take 25 seconds.
+ *
+ * All hooks come out, so the home screen closes with its own code only.
+ *
+ * PowerManager.Terminate is not hooked for this: it runs too late, when the
+ * daemons are already gone.
+ */
+void prepare_home_screen_exit() {
+    if (g_home_screen_exiting.exchange(true, std::memory_order_acq_rel))
+        return;
+    size_t installed = 0;
+    g_hooks_removed = static_cast<int>(RemoveAllDetours(&installed));
+    g_hooks_installed = static_cast<int>(installed);
+    shellui_log("ShellUI is exiting");
+    pthread_t watch;
+    if (pthread_create(&watch, nullptr, exit_watch_thread, nullptr) == 0) {
+        pthread_detach(watch);
+        /* Give the first line time to reach the disk, but never wait for it. */
+        for (int i = 0; i < 10 && !g_exit_recorded; ++i)
+            usleep(50 * 1000);
+    }
+    if (global_conf.game_rest_kill || global_conf.util_rest_kill) {
+        pthread_t thread;
+        g_exit_kills_done = false;
+        if (pthread_create(&thread, nullptr, exit_kills_thread, nullptr) == 0) {
+            pthread_detach(thread);
+            for (int i = 0; i < 20 && !g_exit_kills_done; ++i)
+                usleep(50 * 1000);
+        }
+    }
+    // No message: drawing one would use an interface that is shutting down.
+    pause_resume_kstuff(NOT_PAUSED, false);
+    record_exit_step("kstuff left as it is, ready to close", 0);
+    shellui_log("ShellUI is ready to exit");
+}
+

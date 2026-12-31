@@ -3,43 +3,14 @@ cmake_minimum_required (VERSION 3.20)
 set(basename "daemon")
 project(${basename} C CXX ASM)
 
-# Language Standard Defaults
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-
-set(CMAKE_CXX_EXTENSIONS ON)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 20)
-
-# Check for sub-project as part of main build or external build
-if (NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-	set(IS_SUBPROJECT TRUE)
-else()
-	set(IS_SUBPROJECT FALSE)
-endif()
-
-message("IS_SUBPROJECT: ${IS_SUBPROJECT}")
+hen_module_prologue(C_STANDARD 11 CXX_STANDARD 20)
 
 set(D_CWD "${CMAKE_CURRENT_SOURCE_DIR}")
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${D_CWD}/../bin)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${D_CWD}/bin)
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${D_CWD}/bin)	# static libs are archive
+hen_output_dirs()
 set(D_SRC ${D_CWD}/source)
-
-# Headers
-include_directories	(SYSTEM "${PS5_PAYLOAD_SDK}")
-include_directories	(SYSTEM "${PS5_PAYLOAD_SDK}/include")
-include_directories (SYSTEM "${D_CWD}/../libelfloader/include")
 
 add_executable(${PROJECT_NAME})
 set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "${PROJECT_NAME}.elf")
-
-# Must build with clang
-if ("${CMAKE_CXX_COMPILER_ID}" MATCHES "[Cc]lang")
-	set(IS_CLANG 1)
-else()
-	message(FATAL_ERROR "${PROJECT_NAME} is meant to be built with clang! CompilerID: ${CMAKE_CXX_COMPILER_ID}")
-endif()
 
 # Finalize main target sources
 target_compile_options(${PROJECT_NAME} PUBLIC
@@ -48,25 +19,58 @@ target_compile_options(${PROJECT_NAME} PUBLIC
 	$<$<COMPILE_LANGUAGE:ASM>:${ASM_FLAGS}>
 )
 
-message("========== build: ${PROJECT_NAME} ==========")
+file(GLOB SrcFiles CONFIGURE_DEPENDS ${D_SRC}/*.c ${D_SRC}/*.cpp ${D_SRC}/../include/*.h ${D_SRC}/../include/*.hpp ${D_SRC}/*.s ${ETAHEN_THIRD_PARTY_DIR}/cJSON/*.cpp ${ETAHEN_THIRD_PARTY_DIR}/cJSON/*.hpp)
 
+# Stray typo-named duplicate of embedded_payloads.c (note the triple 'd'); it
+# re-defines shellui_elf_start et al. The canonical file is embedded_payloads.c
+# (referenced explicitly below for OBJECT_DEPENDS), so drop the duplicate.
+list(REMOVE_ITEM SrcFiles "${D_SRC}/embeddded_payloads.c")
 
-file(GLOB SrcFiles ${D_SRC}/*.c ${D_SRC}/*.cpp ${D_SRC}/../include/*.h ${D_SRC}/../include/*.hpp ${D_SRC}/*.s ${D_SRC}/../../extern/tiny-json/*.cpp ${D_SRC}/../../extern/tiny-json/*.hpp ${D_SRC}/../../extern/cJSON/*.cpp ${D_SRC}/../../extern/cJSON/*.hpp ${D_SRC}/../../lib/backtrace.cpp)
-
-set(CMAKE_C_FLAGS "--target=x86_64-sie-ps5 -DPPR -DPS5 -DPS5_FW_VERSION=${V_FW} ")
+set(CMAKE_C_FLAGS "${HEN_PS5_TARGET_FLAGS} ")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-keyword-macro -fPIC -fPIE -march=znver2 -Wall -Werror -fstack-protector-all")
-set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -DDEBUG -gfull -gdwarf-2 -O0 -pedantic -pedantic-errors")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0 ")
+set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -gfull -gdwarf-2 -pedantic -pedantic-errors")
 
-target_sources(${PROJECT_NAME} PRIVATE ${SrcFiles})
-target_include_directories(${PROJECT_NAME} PRIVATE "${D_CWD}/include")
-target_link_directories	(${PROJECT_NAME} PUBLIC "${PROJECT_ROOT}/lib")
-add_dependencies(${PROJECT_NAME} NineS shellui hijacker SelfDecryptor elfldr)
-target_link_libraries	(${PROJECT_NAME} PUBLIC hijacker ScePad SceSystemService SceNotification SceNet SceRegMgr SceSysmodule SceUserService SceNetCtl SceSysCore kernel_sys SceAppInstUtil NineS elfldr SelfDecryptor)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-# Add post-build command
-add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} --remove-section .debug_info --remove-section .debug_abbrev --remove-section .debug_line --remove-section .debug_str --remove-section .debug_loc --remove-section .debug_aranges --remove-section .debug_ranges --remove-section .debug_pubnames --remove-section .debug_pubtypes --remove-section .debug_frame --strip-unneeded $<TARGET_FILE:${PROJECT_NAME}>
-    COMMENT "Stripping debugging information from ${PROJECT_NAME}.elf"
+target_sources(${PROJECT_NAME} PRIVATE ${SrcFiles} "${ETAHEN_COMMON_DIR}/elfldr_remote.c"
+  "${ETAHEN_THIRD_PARTY_DIR}/tiny-json/tiny-json.cpp")
+# tiny-json is a pinned third-party module; keep its upstream warning profile.
+set_source_files_properties(
+  "${ETAHEN_THIRD_PARTY_DIR}/tiny-json/tiny-json.cpp"
+  PROPERTIES COMPILE_FLAGS "-Wno-error -Wno-unused-parameter -Wno-sign-compare")
+# .incbin in embedded_payloads.c is invisible to the compiler dependency scanner.
+# Without OBJECT_DEPENDS, embedded payload rebuilds do not re-embed into daemon.elf.
+if(DEFINED ETAHEN_OUT_BIN)
+	set(_hen_util_elf "${ETAHEN_OUT_BIN}/util.elf")
+	set(_hen_elfldr_elf "${ETAHEN_OUT_BIN}/hen_elfldr.elf")
+else()
+	set(_hen_util_elf "${PROJECT_ROOT}/bin/util.elf")
+	set(_hen_elfldr_elf "${PROJECT_ROOT}/bin/hen_elfldr.elf")
+endif()
+set_source_files_properties(
+	${D_SRC}/embedded_payloads.c
+	PROPERTIES OBJECT_DEPENDS
+		"${ETAHEN_OUT_BIN}/shellui.elf;${_hen_util_elf};${_hen_elfldr_elf}"
 )
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+		ETAHEN_SHELLUI_ELF="${ETAHEN_OUT_BIN}/shellui.elf"
+		ETAHEN_UTIL_ELF="${_hen_util_elf}"
+		ETAHEN_ELFLDR_ELF="${_hen_elfldr_elf}"
+)
+hen_target_debug_define(${PROJECT_NAME})
+target_include_directories(${PROJECT_NAME} PRIVATE
+	"${D_CWD}/include"
+	"${ETAHEN_THIRD_PARTY_DIR}/tiny-json"
+	"${ETAHEN_THIRD_PARTY_DIR}/cJSON"
+	"${PROJECT_ROOT}/libhen_settings/include"
+	"${PROJECT_ROOT}/libhen_ipc/include"
+	"${PROJECT_ROOT}/libhen_proc/include"
+	"${PROJECT_ROOT}/libhen_fps/include"
+	"${PROJECT_ROOT}/libhen_platform/include"
+	"${PROJECT_ROOT}/include"
+)
+target_link_directories	(${PROJECT_NAME} PUBLIC "${ETAHEN_PS5_STUB_DIR}")
+add_dependencies(${PROJECT_NAME} hen_version util hen_elfldr_server NineS shellui hijacker hen_settings hen_ipc hen_proc hen_fps hen_platform hen_ready hen_elfldr)
+# Supervises private :9020 via external :9021, then restarts embedded util via :9020.
+target_link_libraries	(${PROJECT_NAME} PUBLIC hen_ipc hen_settings hen_proc hen_fps hen_platform hen_ready hen_elfldr hijacker SceSystemService SceNotification SceUserService SceNetCtl SceSysCore kernel_sys NineS)
 
+hen_use_kernel_lock(${PROJECT_NAME})
+hen_strip_debug(${PROJECT_NAME})

@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 etaHEN / LightningMods
+/* Copyright (C) 2025 OnionHEN / etaHEN / LightningMods
 
 This program is free software; you can redistribute it and/or modify it
 under the terms of the GNU General Public License as published by the
@@ -17,12 +17,8 @@ along with this program; see the file COPYING. If not, see
 #pragma once
 #include <string>
 #include <msg.hpp>
-struct clientArgs {
-    std::string ip;
-    int socket;
-    int cl_nmb;
-
-};
+#include <hen/ipc_server.hpp>
+// clientArgs = hen::IpcClientArgs (see ipc_server.hpp)
 extern bool show_notification;
 #ifdef __cplusplus
 #define restrict // Define restrict as empty for C++

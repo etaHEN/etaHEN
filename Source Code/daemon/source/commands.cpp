@@ -17,15 +17,16 @@ along with this program; see the file COPYING. If not, see
 #include <hijacker/hijacker.hpp>
 #include <notify.hpp>
 #include <util.hpp>
-#include <freebsd-helper.h>
 #include "hijacker.hpp"
 #include "launcher.hpp"
 #include "globalconf.hpp"
+#include <hen/app_jailbreak_policy.hpp>
 #include "ipc.hpp"
-#include "../../extern/tiny-json/tiny-json.hpp"
+#include <set>
+#include <tiny-json.hpp>
 
 #include <atomic>
-#include <string>
+#include <map>
 #include <sstream>
 #include <iomanip>
 #include <unordered_set>
@@ -47,14 +48,34 @@ along with this program; see the file COPYING. If not, see
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <netinet/in.h>
+#include <sys/event.h>
+#include "cJSON.hpp"
+#include "hen_cjson.hpp"
+#include <hen/pt.h>
+#include <hen/ucred.h>
+#include <hen/proc.h>
 
+#include <hen/net.h>
+#include <ps5/net_ctl.h>
 extern "C" {
 #include <ps5/kernel.h>
 pid_t elfldr_spawn(const char* cwd, int stdio, uint8_t* elf, const char* name);
 }
 
 using namespace std;
-extern struct daemon_settings global_conf;
+/* 'global_conf' (legacy 'struct daemon_settings') has been superseded by the
+ * shared hen::SettingsStore (g_settings). The three surviving reads below were
+ * migrated to g_settings.snapshot(), so the stale extern is dropped.
+ *
+ * Dump_Option is a vestigial dumper enum: Start_Dumper is declared but never
+ * called in this build and dump_opt is only emitted as an int, so a minimal
+ * definition is enough to keep the surviving references compiling. */
+enum Dump_Option { DUMP_ALL = 0, DUMP_BASE, DUMP_PATCH };
+
+/* Sony user-service login list (mirrors source/include/global.h). */
+struct UserServiceLoginUserIdList { int user_id[4]; };
+extern "C" int sceUserServiceGetLoginUserIdList(struct UserServiceLoginUserIdList *list);
+
 // Global variables
 std::string dump_path;
 std::string dump_title;
@@ -75,6 +96,18 @@ extern int DISCORD_RPC_SERVER_PORT;
 pthread_mutex_t jb_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t lock;
 
+inline constexpr std::size_t kMaxAppJailbreakExactTitleIds = 20;
+inline constexpr std::size_t kMaxAppJailbreakTitleIdPrefixes = 20;
+
+struct AppJailbreakAllowlist {
+  std::array<std::string, kMaxAppJailbreakExactTitleIds> exact_title_ids = {
+      "ITEM00001", "NPXS39041", "PKGI13337", "PKGI12345", "TOOL00001"};
+  std::size_t exact_title_id_count = 5;
+
+  std::array<std::string, kMaxAppJailbreakTitleIdPrefixes>
+      title_id_prefixes = {"LAPY"};
+  std::size_t title_id_prefix_count = 1;
+};
 // Command enum
 enum Commands : int {
   INVALID_CMD = -1,
@@ -95,35 +128,6 @@ enum Commands : int {
 // Constants
 #define MAX_TID_SIZE 10
 
-// Network structures
-typedef struct SceNetEtherAddr {
-  uint8_t data[6];
-} SceNetEtherAddr;
-
-typedef union SceNetCtlInfo {
-  uint32_t device;
-  SceNetEtherAddr ether_addr;
-  uint32_t mtu;
-  uint32_t link;
-  SceNetEtherAddr bssid;
-  char ssid[33];
-  uint32_t wifi_security;
-  int32_t rssi_dbm;
-  uint8_t rssi_percentage;
-  uint8_t channel;
-  uint32_t ip_config;
-  char dhcp_hostname[256];
-  char pppoe_auth_name[128];
-  char ip_address[16];
-  char netmask[16];
-  char default_route[16];
-  char primary_dns[16];
-  char secondary_dns[16];
-  uint32_t http_proxy_config;
-  char http_proxy_server[256];
-  uint16_t http_proxy_port;
-} SceNetCtlInfo;
-
 // App information structure
 typedef struct app_info {
   uint32_t app_id;
@@ -142,7 +146,6 @@ bool isProcessAlive(int pid) noexcept;
 bool GetFileContents(const char *path, char **buffer);
 void notify(bool show_watermark, const char *text, ...);
 bool rmtree(const char *path);
-int get_ip_address(char *ip_address);
 bool Get_Running_App_TID(std::string& title_id, int& BigAppid);
 bool is_whitelisted_app(const std::string &tid);
 void *Play_time_thread(void *args) noexcept;
@@ -150,7 +153,7 @@ bool enable_toolbox();
 bool isUserLoggedIn();
 pid_t find_pid(const char *name);
 bool Open_Utility_Elf(const char *path, uint8_t **buffer);
-void *fifo_and_dumper_thread(void *args) noexcept;
+void *recovery_and_dumper_thr(void *args) noexcept;
 void *runDirectPKGInstaller(void *args);
 void *startDiscordRpcServerThread(void *arg);
 void Start_Dumper(const char *source, const char *destination, const char *title_id, Dump_Option opt);
@@ -182,6 +185,7 @@ extern "C" {
 char ip_address[20];
 int last_BigAppid = -1;
 bool shown_dead_noti = false;
+const hen::AppJailbreakAllowlist app_jailbreak_allowlist{};
 
 // Function implementations
 bool if_exists(const char *path) {
@@ -282,40 +286,12 @@ static bool getDurationForTID(const char *filename, const char *target_tid, uint
   return (found == true) ? true : writeRecord(filename, target_tid, 0);
 }
 
-bool GetFileContents(const char *path, char **buffer) {
-  FILE *fp = fopen(path, "rb");
-  if (fp == NULL) {
-    etaHEN_log("failed to open %s", path);
-    return false;
-  }
-
-  fseek(fp, 0, SEEK_END);
-  long size = ftell(fp);
-  fseek(fp, 0, SEEK_SET);
-
-  if (size == 0) {
-    fclose(fp);
-    etaHEN_log("size is 0");
-    return false;
-  }
-
-  *buffer = (char *)malloc(size + 1); // Allocate memory for the file content plus null terminator
-  if (*buffer == NULL) {
-    etaHEN_log("failed to allocate memory (OOM)");
-    fclose(fp);
-    return false;
-  }
-
-  if (fread(*buffer, size, 1, fp) != 1) {
-    fclose(fp);
-    free(*buffer);
-    return false;
-  }
-
-  fclose(fp);
-  (*buffer)[size] = '\0'; // Null-terminate the buffer
-  return true;
+extern "C" {
+  int sceKernelTerminateProcess(int pid, int *ret);
 }
+
+
+
 
 void notify(bool show_watermark, const char *text, ...) {
   OrbisNotificationRequest req;
@@ -342,61 +318,18 @@ void notify(bool show_watermark, const char *text, ...) {
   sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-int get_ip_address(char *ip_address) {
-  int ret;
-  SceNetCtlInfo info;
+int get_ip_address(char *ip_address, size_t size)
+{
+	const hen_net_ip_status status = hen_net_get_ip_address(ip_address, size);
 
-  ret = sceNetCtlGetInfo(14, &info);
-  if (ret < 0)
-    goto error;
+	if (status == HEN_NET_IP_DISCONNECTED || status == HEN_NET_IP_UNAVAILABLE) {
+		etaHEN_log("Network is disconnected or unavailable.");
+	}
 
-  memcpy(ip_address, info.ip_address, sizeof(info.ip_address));
-  return ret;
-
-error:
-  memcpy(ip_address, "IP NOT FOUND", sizeof(info.ip_address));
-  return -1;
+	return status == HEN_NET_IP_OK ? 0 : -1;
 }
 
-bool Get_Running_App_TID(std::string &title_id, int &BigAppid) {
-  char tid[255];
-  BigAppid = sceSystemServiceGetAppIdOfRunningBigApp();
-  if (BigAppid < 0) {
-    return false;
-  }
-  (void)memset(tid, 0, sizeof tid);
 
-  if (sceSystemServiceGetAppTitleId(BigAppid, &tid[0]) != 0) {
-    return false;
-  }
-
-  title_id = std::string(tid);
-  return true;
-}
-
-bool is_whitelisted_app(const std::string &tid) {
-  // Static set of exactly matched title IDs (only initialized once)
-  static const std::unordered_set<std::string> whitelist = {
-      "ITEM00001",
-      "NPXS39041", 
-      "DUMP00000",
-      "PKGI13337",
-      "PKGI12345",
-      "TOOL00001",
-  };
-  
-  // Check for exact matches
-  if (whitelist.find(tid) != whitelist.end()) {
-      return true;
-  }
-  
-  // Check for partial match with "LAPY"
-  if (tid.find("LAPY") != std::string::npos) {
-      return true;
-  }
-  
-  return false;
-}
 
 void *Play_time_thread(void *args) noexcept {
   const char *filename = "/data/etaHEN/playtime.bin";
@@ -507,64 +440,911 @@ pid_t find_pid(const char *name) {
   return pid;
 }
 
-bool Open_Utility_Elf(const char *path, uint8_t **buffer) {
-  if (!path || !buffer) {
-    etaHEN_log("Invalid arguments: path or buffer is null.");
+extern "C" {
+#include <ps5/kernel.h>
+
+int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
+int sceKernelGetProcessName(int pid, char *name);
+}
+
+namespace {
+
+pthread_mutex_t jb_control_lock = PTHREAD_MUTEX_INITIALIZER;
+std::atomic_bool jb_listener_enabled{true};
+int jb_control_write_fd = -1;
+
+/** Same authid etaHEN / Hijacker::jailbreak historically used. */
+constexpr uint64_t kJbAuthId = 0x4801000000000013ull;
+constexpr size_t kMaxRequestBytes = 4096;
+constexpr int kProcResolveAttempts = 3;
+constexpr useconds_t kProcResolveUsleep = 30 * 1000;
+constexpr const char *kMountRoot = "/mnt";
+constexpr const char *kSandboxRoot = "/mnt/sandbox";
+constexpr const char *kJailbreakReqNames[] = {
+    "etahen_jailbreak",
+};
+
+bool is_whitelisted_app(const std::string &tid,
+                        const hen::AppJailbreakAllowlist &allowlist) {
+  return hen::app_jailbreak::is_whitelisted(tid, allowlist);
+}
+
+int jb_read_uid(pid_t pid) {
+  if (kernel_get_proc(pid) == 0) {
+    return -1;
+  }
+  return static_cast<int>(kernel_get_ucred_uid(pid));
+}
+
+uint64_t jb_read_authid(pid_t pid) {
+  if (kernel_get_proc(pid) == 0) {
+    return 0;
+  }
+  return kernel_get_ucred_authid(pid);
+}
+
+/**
+ * Full app jailbreak (uid0 + authid + caps + optional sandbox escape).
+ * Uses ps5-payload-sdk kernel helpers so it tracks the FW symbols the HEN
+ * already resolved into KERNEL_ADDRESS_*.
+ */
+bool jb_apply_privileges(pid_t pid, bool escape_sandbox) {
+  static const uint8_t kFullCaps[16] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  };
+
+  const intptr_t kproc = kernel_get_proc(pid);
+  if (kproc == 0) {
+    etaHEN_log("[JB] kernel_get_proc(%d)=0 (ALLPROC=0x%lx rootvnode=0x%lx)",
+             static_cast<int>(pid),
+             static_cast<unsigned long>(KERNEL_ADDRESS_ALLPROC),
+             static_cast<unsigned long>(KERNEL_ADDRESS_ROOTVNODE));
     return false;
   }
 
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    etaHEN_log("Failed to open file: %s (error: %s)", path, strerror(errno));
+  if (kernel_set_ucred_uid(pid, 0) != 0) {
+    etaHEN_log("[JB] kernel_set_ucred_uid failed pid=%d",
+              static_cast<int>(pid));
+    return false;
+  }
+  (void)kernel_set_ucred_ruid(pid, 0);
+  (void)kernel_set_ucred_svuid(pid, 0);
+  (void)kernel_set_ucred_rgid(pid, 0);
+
+  /* cr_ngroups is not exposed by SDK helpers; its ucred offset is 0x10. */
+  const intptr_t ucred = kernel_get_proc_ucred(pid);
+  if (ucred) {
+    const uint32_t ngroups = 0;
+    (void)kernel_copyin(&ngroups, ucred + 0x10, sizeof(ngroups));
+  }
+
+  if (kernel_set_ucred_authid(pid, kJbAuthId) != 0) {
+    etaHEN_log("[JB] kernel_set_ucred_authid failed pid=%d",
+              static_cast<int>(pid));
+    return false;
+  }
+  if (kernel_set_ucred_caps(pid, kFullCaps) != 0) {
+    etaHEN_log("[JB] kernel_set_ucred_caps failed pid=%d",
+              static_cast<int>(pid));
     return false;
   }
 
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    etaHEN_log("Failed to get file stats for %s (error: %s)", path, strerror(errno));
-    close(fd);
+  /* sceAttr byte at ucred+0x83 = 0x80 enables ptrace. */
+  uint8_t attrs[32] = {};
+  if (kernel_get_ucred_attrs(pid, attrs) != 0) {
+    etaHEN_log("[JB] kernel_get_ucred_attrs failed pid=%d",
+              static_cast<int>(pid));
+    return false;
+  }
+  attrs[3] = 0x80;
+  if (kernel_set_ucred_attrs(pid, attrs) != 0) {
+    etaHEN_log("[JB] kernel_set_ucred_attrs failed pid=%d",
+              static_cast<int>(pid));
     return false;
   }
 
-  if (st.st_size == 0) {
-    etaHEN_log("File %s is empty.", path);
-    close(fd);
+  if (escape_sandbox) {
+    const intptr_t root = kernel_get_root_vnode();
+    if (root == 0) {
+      etaHEN_log("[JB] kernel_get_root_vnode()=0 - cannot escape sandbox");
+      return false;
+    }
+    if (kernel_set_proc_rootdir(pid, root) != 0) {
+      etaHEN_log("[JB] kernel_set_proc_rootdir failed pid=%d",
+                static_cast<int>(pid));
+      return false;
+    }
+    if (kernel_set_proc_jaildir(pid, root) != 0) {
+      etaHEN_log("[JB] kernel_set_proc_jaildir failed pid=%d",
+                static_cast<int>(pid));
+      return false;
+    }
+  }
+
+  return kernel_get_ucred_uid(pid) == 0;
+}
+
+bool path_is_directory(const std::string &path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool path_is_within(const std::string &path, const std::string &root) {
+  return path == root ||
+         (path.size() > root.size() &&
+          path.compare(0, root.size(), root) == 0 &&
+          path[root.size()] == '/');
+}
+
+enum class WatchKind {
+  MountRoot,
+  SandboxRoot,
+  SlotDirectory,
+  DownloadDirectory,
+  RequestFile,
+};
+
+const char *watch_kind_name(WatchKind kind) {
+  switch (kind) {
+  case WatchKind::MountRoot:
+    return "mount-root";
+  case WatchKind::SandboxRoot:
+    return "sandbox-root";
+  case WatchKind::SlotDirectory:
+    return "slot";
+  case WatchKind::DownloadDirectory:
+    return "download0";
+  case WatchKind::RequestFile:
+    return "request";
+  }
+  return "unknown";
+}
+
+struct VnodeWatch {
+  int fd = -1;
+  WatchKind kind = WatchKind::MountRoot;
+  std::string path;
+  std::string tid;
+  std::string slot_path;
+};
+
+struct TrackedApp {
+  uint32_t app_id = 0;
+  std::set<pid_t> pids;
+};
+
+class JailbreakEventLoop {
+public:
+  explicit JailbreakEventLoop(int control_read_fd)
+      : control_read_fd_(control_read_fd) {}
+
+  ~JailbreakEventLoop() {
+    close_vnode_watches();
+    if (kq_ >= 0) {
+      close(kq_);
+    }
+  }
+
+  void run() {
+    if (!rebuild()) {
+      return;
+    }
+
+    struct kevent events[16];
+    while (true) {
+      const int count = kevent(kq_, nullptr, 0, events,
+                               sizeof(events) / sizeof(events[0]), nullptr);
+      if (count < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        etaHEN_log("[JB] kevent wait failed: %s", strerror(errno));
+        break;
+      }
+
+      for (int i = 0; i < count; ++i) {
+        const struct kevent &event = events[i];
+        if (event.filter == EVFILT_READ &&
+            event.ident == static_cast<uintptr_t>(control_read_fd_)) {
+          drain_control_pipe();
+          /* Replacing kqueue invalidates every remaining event in this batch. */
+          if (!rebuild()) {
+            return;
+          }
+          break;
+        }
+
+        if (event.flags & EV_ERROR) {
+          etaHEN_log("[JB] kqueue event error filter=%d ident=%lu error=%lld",
+                    static_cast<int>(event.filter),
+                    static_cast<unsigned long>(event.ident),
+                    static_cast<long long>(event.data));
+          continue;
+        }
+
+        if (event.filter == EVFILT_PROC) {
+          handle_process_event(event);
+        } else if (event.filter == EVFILT_VNODE) {
+          handle_vnode_event(event);
+        }
+      }
+    }
+  }
+
+private:
+  bool install_control_watch(int kq) const {
+    struct kevent event;
+    EV_SET(&event, static_cast<uintptr_t>(control_read_fd_), EVFILT_READ,
+           EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
+    return kevent(kq, &event, 1, nullptr, 0, nullptr) == 0;
+  }
+
+  bool rebuild() {
+    const int new_kq = kqueue();
+    if (new_kq < 0) {
+      etaHEN_log("[JB] kqueue create failed: %s", strerror(errno));
+      return false;
+    }
+    if (!install_control_watch(new_kq)) {
+      etaHEN_log("[JB] control-pipe watch failed: %s", strerror(errno));
+      close(new_kq);
+      return false;
+    }
+
+    close_vnode_watches();
+    if (kq_ >= 0) {
+      close(kq_);
+    }
+    kq_ = new_kq;
+    syscore_pid_ = -1;
+    pid_to_tid_.clear();
+    active_apps_.clear();
+
+    const bool enabled =
+        jb_listener_enabled.load(std::memory_order_acquire);
+    if (!enabled) {
+      etaHEN_log("[JB] event listener idle (App jailbreak disabled)");
+      return true;
+    }
+
+    syscore_pid_ = find_pid("SceSysCore.elf");
+    if (syscore_pid_ <= 0) {
+      etaHEN_log("[JB] cannot find SceSysCore.elf; lifecycle listener inactive");
+      return true;
+    }
+
+    struct kevent event;
+    EV_SET(&event, static_cast<uintptr_t>(syscore_pid_), EVFILT_PROC,
+           EV_ADD | EV_ENABLE | EV_CLEAR,
+           NOTE_FORK | NOTE_EXEC | NOTE_TRACK, 0, nullptr);
+    if (kevent(kq_, &event, 1, nullptr, 0, nullptr) != 0) {
+      etaHEN_log("[JB] cannot watch SceSysCore pid=%d: %s",
+                static_cast<int>(syscore_pid_), strerror(errno));
+      syscore_pid_ = -1;
+      return true;
+    }
+
+    etaHEN_log("[JB] event listener active: SceSysCore pid=%d, "
+             "fflags=NOTE_FORK|NOTE_EXEC|NOTE_TRACK, no polling/fallback",
+             static_cast<int>(syscore_pid_));
+    return true;
+  }
+
+  void drain_control_pipe() const {
+    char buffer[64];
+    while (read(control_read_fd_, buffer, sizeof(buffer)) > 0) {
+    }
+  }
+
+  void handle_process_event(const struct kevent &event) {
+    const pid_t pid = static_cast<pid_t>(event.ident);
+
+    etaHEN_log("[JB][diag] proc event pid=%d fflags=0x%x data=%lld flags=0x%x",
+             static_cast<int>(pid), event.fflags,
+             static_cast<long long>(event.data), event.flags);
+
+    if (event.fflags & NOTE_TRACKERR) {
+      etaHEN_log("[JB][diag] NOTE_TRACKERR pid=%d parent=%lld; no fallback",
+                static_cast<int>(pid), static_cast<long long>(event.data));
+    }
+    if (event.fflags & NOTE_EXEC) {
+      inspect_app_process(pid, "exec");
+    }
+    if (event.fflags & NOTE_EXIT) {
+      if (pid == syscore_pid_) {
+        etaHEN_log("[JB] SceSysCore exited; lifecycle listener inactive");
+        syscore_pid_ = -1;
+      } else {
+        remove_app_process(pid);
+      }
+    }
+  }
+
+bool Get_Running_App_TID(std::string &title_id) {
+  char tid[255];
+  
+  int BigAppid = sceSystemServiceGetAppIdOfRunningBigApp();
+  if (BigAppid < 0) {
+    return false;
+  }
+  (void)memset(tid, 0, sizeof tid);
+
+  if (sceSystemServiceGetAppTitleId(BigAppid, &tid[0]) != 0) {
     return false;
   }
 
-  // Allocate buffer and check for allocation failure
-  uint8_t *buf = (uint8_t *)malloc(st.st_size);
-  if (!buf) {
-    etaHEN_log("Failed to allocate memory for file %s (size: %ld bytes).", path, st.st_size);
-    close(fd);
-    return false;
-  }
-
-  ssize_t bytes_read = read(fd, buf, st.st_size);
-  if (bytes_read != st.st_size) {
-    etaHEN_log("Failed to read the entire file %s (read: %ld bytes, expected: %ld bytes).",
-               path, bytes_read, st.st_size);
-    free(buf);
-    close(fd);
-    return false;
-  }
-
-  close(fd);
-  *buffer = buf; // Pass the buffer back to the caller
+  title_id = std::string(tid);
   return true;
 }
-bool cmd_enable_fps(int appid);
+  void inspect_app_process(pid_t pid, const char *source) {
+    if (pid <= 1 || pid_to_tid_.find(pid) != pid_to_tid_.end()) {
+      return;
+    }
+
+    char process_name[64] = {};
+    const int name_rc = sceKernelGetProcessName(pid, process_name);
+    app_info_t info {};
+    const int app_info_rc = sceKernelGetAppInfo(pid, &info);
+    if (app_info_rc != 0) {
+      etaHEN_log("[JB][diag] %s pid=%d name_rc=%d name='%s' "
+               "GetAppInfo rc=%d errno=%d",
+               source, static_cast<int>(pid), name_rc, process_name,
+               app_info_rc, errno);
+      return;
+    }
+    std::string tid;
+    if(!Get_Running_App_TID(tid)) {
+      etaHEN_log("[JB][diag] %s pid=%d name_rc=%d name='%s' "
+               "Get_Running_App_TID failed",
+               source, static_cast<int>(pid), name_rc, process_name);
+      return;
+    }
+
+    const bool whitelisted =
+        !tid.empty() &&
+        is_whitelisted_app(tid, app_jailbreak_allowlist);
+    etaHEN_log("[JB][diag] %s pid=%d name_rc=%d name='%s' appid=%u "
+             "tid='%s' whitelist=%s",
+             source, static_cast<int>(pid), name_rc, process_name, info.app_id,
+             tid.c_str(),
+             hen::app_jailbreak::whitelist_reason(
+                 tid, app_jailbreak_allowlist));
+    if (!whitelisted) {
+      return;
+    }
+
+    struct kevent event;
+    EV_SET(&event, static_cast<uintptr_t>(pid), EVFILT_PROC,
+           EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_EXIT, 0, nullptr);
+    if (kevent(kq_, &event, 1, nullptr, 0, nullptr) != 0) {
+      etaHEN_log("[JB] cannot watch exit pid=%d tid=%s: %s",
+                static_cast<int>(pid), tid.c_str(), strerror(errno));
+      return;
+    }
+
+    TrackedApp &app = active_apps_[tid];
+    const bool first_process = app.pids.empty();
+    app.app_id = info.app_id;
+    app.pids.insert(pid);
+    pid_to_tid_[pid] = tid;
+
+    etaHEN_log("[JB] allowed App %s pid=%d tid=%s appid=%u whitelist=%s",
+             source, static_cast<int>(pid), tid.c_str(), info.app_id,
+             hen::app_jailbreak::whitelist_reason(
+                 tid, app_jailbreak_allowlist));
+
+    if (first_process) {
+      ensure_sandbox_root_watch();
+      discover_slots(tid);
+    }
+  }
+
+  void remove_app_process(pid_t pid) {
+    const auto pid_it = pid_to_tid_.find(pid);
+    if (pid_it == pid_to_tid_.end()) {
+      return;
+    }
+    const std::string tid = pid_it->second;
+    pid_to_tid_.erase(pid_it);
+
+    const auto app_it = active_apps_.find(tid);
+    if (app_it == active_apps_.end()) {
+      return;
+    }
+    app_it->second.pids.erase(pid);
+    if (!app_it->second.pids.empty()) {
+      return;
+    }
+
+    active_apps_.erase(app_it);
+    remove_tid_watches(tid);
+    etaHEN_log("[JB] allowed App exited tid=%s; sandbox watches removed",
+             tid.c_str());
+    if (active_apps_.empty()) {
+      close_vnode_watches();
+    }
+  }
+
+  bool add_vnode_watch(WatchKind kind, const std::string &path,
+                       const std::string &tid = {},
+                       const std::string &slot_path = {}) {
+    if (path_to_fd_.find(path) != path_to_fd_.end()) {
+      return true;
+    }
+
+    int flags = O_RDONLY | O_NONBLOCK;
+    const bool is_directory = kind != WatchKind::RequestFile;
+    if (is_directory) {
+      flags |= O_DIRECTORY;
+    }
+    const int fd = open(path.c_str(), flags);
+    if (fd < 0) {
+      etaHEN_log("[JB][diag] open watcher failed kind=%s path=%s errno=%d (%s)",
+                watch_kind_name(kind), path.c_str(), errno, strerror(errno));
+      return false;
+    }
+
+    const uint32_t vnode_flags =
+        is_directory
+            ? NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE |
+                  NOTE_RENAME | NOTE_REVOKE
+            : NOTE_WRITE | NOTE_EXTEND | NOTE_CLOSE_WRITE | NOTE_DELETE |
+                  NOTE_RENAME | NOTE_REVOKE;
+    struct kevent event;
+    EV_SET(&event, static_cast<uintptr_t>(fd), EVFILT_VNODE,
+           EV_ADD | EV_ENABLE | EV_CLEAR, vnode_flags, 0, nullptr);
+    if (kevent(kq_, &event, 1, nullptr, 0, nullptr) != 0) {
+      etaHEN_log("[JB] cannot watch path=%s: %s", path.c_str(),
+                strerror(errno));
+      close(fd);
+      return false;
+    }
+
+    vnode_watches_.emplace(
+        fd, VnodeWatch{fd, kind, path, tid, slot_path});
+    path_to_fd_.emplace(path, fd);
+    etaHEN_log("[JB][diag] vnode watch added kind=%s fd=%d path=%s tid=%s",
+             watch_kind_name(kind), fd, path.c_str(),
+             tid.empty() ? "-" : tid.c_str());
+    return true;
+  }
+
+  void remove_vnode_watch(int fd) {
+    const auto it = vnode_watches_.find(fd);
+    if (it == vnode_watches_.end()) {
+      return;
+    }
+    path_to_fd_.erase(it->second.path);
+    close(it->second.fd);
+    vnode_watches_.erase(it);
+  }
+
+  void remove_watch_tree(const std::string &root) {
+    std::vector<int> remove;
+    for (const auto &entry : vnode_watches_) {
+      if (path_is_within(entry.second.path, root)) {
+        remove.push_back(entry.first);
+      }
+    }
+    for (const int fd : remove) {
+      remove_vnode_watch(fd);
+    }
+  }
+
+  void remove_tid_watches(const std::string &tid) {
+    std::vector<int> remove;
+    for (const auto &entry : vnode_watches_) {
+      if (entry.second.tid == tid) {
+        remove.push_back(entry.first);
+      }
+    }
+    for (const int fd : remove) {
+      remove_vnode_watch(fd);
+    }
+  }
+
+  void close_vnode_watches() {
+    for (const auto &entry : vnode_watches_) {
+      close(entry.second.fd);
+    }
+    vnode_watches_.clear();
+    path_to_fd_.clear();
+  }
+
+  void ensure_sandbox_root_watch() {
+    if (active_apps_.empty()) {
+      return;
+    }
+    if (path_is_directory(kSandboxRoot)) {
+      const auto mount_it = path_to_fd_.find(kMountRoot);
+      if (mount_it != path_to_fd_.end()) {
+        remove_vnode_watch(mount_it->second);
+      }
+      (void)add_vnode_watch(WatchKind::SandboxRoot, kSandboxRoot);
+      return;
+    }
+
+    etaHEN_log("[JB][diag] sandbox root absent; watching %s", kMountRoot);
+    remove_watch_tree(kSandboxRoot);
+    if (!add_vnode_watch(WatchKind::MountRoot, kMountRoot)) {
+      etaHEN_log("[JB] cannot watch %s while waiting for sandbox root: %s",
+                kMountRoot, strerror(errno));
+    }
+  }
+
+  void discover_all_slots() {
+    ensure_sandbox_root_watch();
+    if (path_to_fd_.find(kSandboxRoot) == path_to_fd_.end()) {
+      return;
+    }
+    for (const auto &app : active_apps_) {
+      discover_slots(app.first);
+    }
+  }
+
+  void discover_slots(const std::string &tid) {
+    if (active_apps_.find(tid) == active_apps_.end() ||
+        !path_is_directory(kSandboxRoot)) {
+      etaHEN_log("[JB][diag] slot discovery deferred tid=%s sandbox_root=%d",
+               tid.c_str(), path_is_directory(kSandboxRoot) ? 1 : 0);
+      return;
+    }
+
+    int found = 0;
+    for (int slot = 0; slot <= 50; ++slot) {
+      char suffix[5];
+      snprintf(suffix, sizeof(suffix), "_%03d", slot);
+      const std::string slot_path =
+          std::string(kSandboxRoot) + "/" + tid + suffix;
+      if (!path_is_directory(slot_path)) {
+        continue;
+      }
+      ++found;
+      etaHEN_log("[JB][diag] sandbox slot found tid=%s slot=%03d path=%s",
+               tid.c_str(), slot, slot_path.c_str());
+      (void)add_vnode_watch(WatchKind::SlotDirectory, slot_path, tid,
+                            slot_path);
+      ensure_download_watch(tid, slot_path);
+    }
+    etaHEN_log("[JB][diag] slot discovery complete tid=%s checked=51 found=%d",
+             tid.c_str(), found);
+  }
+
+  void ensure_download_watch(const std::string &tid,
+                             const std::string &slot_path) {
+    if (active_apps_.find(tid) == active_apps_.end()) {
+      return;
+    }
+    const std::string download_path = slot_path + "/download0";
+    if (!path_is_directory(download_path)) {
+      remove_watch_tree(download_path);
+      return;
+    }
+    (void)add_vnode_watch(WatchKind::DownloadDirectory, download_path, tid,
+                          slot_path);
+    ensure_request_watches(tid, slot_path);
+  }
+
+  void ensure_request_watches(const std::string &tid,
+                              const std::string &slot_path) {
+    const std::string download_path = slot_path + "/download0";
+    for (const char *name : kJailbreakReqNames) {
+      const std::string request_path = download_path + "/" + name;
+      if (path_to_fd_.find(request_path) != path_to_fd_.end()) {
+        continue;
+      }
+      struct stat st {};
+      if (stat(request_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        continue;
+      }
+      if (!add_vnode_watch(WatchKind::RequestFile, request_path, tid,
+                           slot_path)) {
+        continue;
+      }
+      const int request_fd = path_to_fd_[request_path];
+      etaHEN_log("[JB] request file discovered: %s", request_path.c_str());
+      if (process_request(request_fd, 0)) {
+        remove_vnode_watch(request_fd);
+      }
+    }
+  }
+
+  void handle_vnode_event(const struct kevent &event) {
+    const int fd = static_cast<int>(event.ident);
+    const auto it = vnode_watches_.find(fd);
+    if (it == vnode_watches_.end()) {
+      return;
+    }
+    const VnodeWatch watch = it->second;
+    const bool invalidated =
+        (event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0;
+    etaHEN_log("[JB][diag] vnode event kind=%s fd=%d fflags=0x%x path=%s",
+             watch_kind_name(watch.kind), fd, event.fflags,
+             watch.path.c_str());
+
+    switch (watch.kind) {
+    case WatchKind::MountRoot:
+      ensure_sandbox_root_watch();
+      if (path_is_directory(kSandboxRoot)) {
+        discover_all_slots();
+      }
+      break;
+    case WatchKind::SandboxRoot:
+      if (invalidated) {
+        remove_watch_tree(kSandboxRoot);
+        ensure_sandbox_root_watch();
+      } else {
+        discover_all_slots();
+      }
+      break;
+    case WatchKind::SlotDirectory:
+      if (invalidated) {
+        remove_watch_tree(watch.path);
+        discover_slots(watch.tid);
+      } else {
+        ensure_download_watch(watch.tid, watch.slot_path);
+      }
+      break;
+    case WatchKind::DownloadDirectory:
+      if (invalidated) {
+        remove_watch_tree(watch.path);
+        ensure_download_watch(watch.tid, watch.slot_path);
+      } else {
+        ensure_request_watches(watch.tid, watch.slot_path);
+      }
+      break;
+    case WatchKind::RequestFile:
+      if (invalidated) {
+        remove_vnode_watch(fd);
+        ensure_request_watches(watch.tid, watch.slot_path);
+      } else if (event.fflags &
+                 (NOTE_WRITE | NOTE_EXTEND | NOTE_CLOSE_WRITE)) {
+        if (process_request(fd, event.fflags)) {
+          remove_vnode_watch(fd);
+        }
+      }
+      break;
+    }
+  }
+
+  bool read_request(int fd, std::string *body, bool *too_large) const {
+    *too_large = false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+      return false;
+    }
+    if (static_cast<uint64_t>(st.st_size) > kMaxRequestBytes) {
+      *too_large = true;
+      return false;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+      return false;
+    }
+
+    body->assign(static_cast<size_t>(st.st_size), '\0');
+    size_t offset = 0;
+    while (offset < body->size()) {
+      const ssize_t count =
+          read(fd, body->data() + offset, body->size() - offset);
+      if (count < 0 && errno == EINTR) {
+        continue;
+      }
+      if (count <= 0) {
+        return false;
+      }
+      offset += static_cast<size_t>(count);
+    }
+    return true;
+  }
+
+  pid_t parse_request_pid(const cJSON *root) const {
+    const cJSON *value = hen_cjson::item(root, "PID");
+    if (cJSON_IsNumber(value)) {
+      if (value->valuedouble != static_cast<double>(value->valueint) ||
+          value->valueint <= 1) {
+        return -1;
+      }
+      return static_cast<pid_t>(value->valueint);
+    }
+    if (!cJSON_IsString(value) || value->valuestring == nullptr) {
+      return -1;
+    }
+
+    errno = 0;
+    char *end = nullptr;
+    const long parsed = strtol(value->valuestring, &end, 10);
+    if (errno != 0 || end == value->valuestring || *end != '\0' ||
+        parsed <= 1 || parsed > INT_MAX) {
+      return -1;
+    }
+    return static_cast<pid_t>(parsed);
+  }
+
+  bool clear_request(const std::string &path) const {
+    if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+      etaHEN_log("[JB] unlink request failed path=%s: %s", path.c_str(),
+                strerror(errno));
+      return false;
+    } else {
+      etaHEN_log("[JB] cleared request file %s", path.c_str());
+    }
+    return true;
+  }
+
+  bool process_request(int fd, uint32_t event_flags) {
+    const auto watch_it = vnode_watches_.find(fd);
+    if (watch_it == vnode_watches_.end()) {
+      return false;
+    }
+    const std::string path = watch_it->second.path;
+    const std::string tid = watch_it->second.tid;
+
+    std::string body;
+    bool too_large = false;
+    if (!read_request(fd, &body, &too_large)) {
+      if (too_large) {
+        etaHEN_log("[JB] request exceeds %lu bytes: %s",
+                  static_cast<unsigned long>(kMaxRequestBytes), path.c_str());
+        return clear_request(path);
+      }
+      return false;
+    }
+
+    hen_cjson::Root json(body);
+    if (!json) {
+      if (event_flags & NOTE_CLOSE_WRITE) {
+        etaHEN_log("[JB] incomplete/invalid request JSON retained for retry: %s",
+                  path.c_str());
+      }
+      return false;
+    }
+
+    const pid_t target_pid = parse_request_pid(json.get());
+    if (target_pid <= 1) {
+      etaHEN_log("[JB] invalid or missing PID in request: %s", path.c_str());
+      return clear_request(path);
+    }
+
+    
+    if (!jb_listener_enabled.load(std::memory_order_acquire) ||
+        active_apps_.find(tid) == active_apps_.end() ||
+        !is_whitelisted_app(tid, app_jailbreak_allowlist)) {
+      etaHEN_log("[JB] request deferred because App jailbreak is inactive: %s",
+               path.c_str());
+      return false;
+    }
+
+    if (!isProcessAlive(target_pid)) {
+      etaHEN_log("[JB] pid=%d is dead; clearing stale request %s",
+                static_cast<int>(target_pid), path.c_str());
+      return clear_request(path);
+    }
+    if (KERNEL_ADDRESS_ALLPROC == 0) {
+      etaHEN_log("[JB] KERNEL_ADDRESS_ALLPROC=0; clearing request %s",
+                path.c_str());
+      return clear_request(path);
+    }
+
+    const int uid_before = jb_read_uid(target_pid);
+    const uint64_t auth_before = jb_read_authid(target_pid);
+    etaHEN_log("[JB] request pid=%d tid=%s pre-jb uid=%d authid=0x%llx",
+             static_cast<int>(target_pid), tid.c_str(), uid_before,
+             static_cast<unsigned long long>(auth_before));
+
+    bool ok = false;
+    for (int attempt = 1; attempt <= kProcResolveAttempts && !ok; ++attempt) {
+      if (kernel_get_proc(target_pid) == 0) {
+        etaHEN_log("[JB] kernel_get_proc(%d)=0 attempt=%d/%d",
+                 static_cast<int>(target_pid), attempt, kProcResolveAttempts);
+        if (!isProcessAlive(target_pid)) {
+          break;
+        }
+        if (attempt < kProcResolveAttempts) {
+          usleep(kProcResolveUsleep);
+        }
+        continue;
+      }
+      if (!jb_listener_enabled.load(std::memory_order_acquire)) {
+        etaHEN_log("[JB] listener disabled before privilege apply; deferring %s",
+                 path.c_str());
+        return false;
+      }
+      ok = jb_apply_privileges(target_pid, /*escape_sandbox=*/true);
+      break;
+    }
+
+    const int uid_after = jb_read_uid(target_pid);
+    const uint64_t auth_after = jb_read_authid(target_pid);
+    etaHEN_log("[JB] post-jb pid=%d uid=%d (was %d) authid=0x%llx "
+             "(was 0x%llx) ok=%d",
+             static_cast<int>(target_pid), uid_after, uid_before,
+             static_cast<unsigned long long>(auth_after),
+             static_cast<unsigned long long>(auth_before), ok ? 1 : 0);
+
+    if (ok && uid_after == 0) {
+      if (g_settings.snapshot().debug_app_jb_msg) {
+        notify(true, "App (PID %i) has been granted a jailbreak",
+                     static_cast<int>(target_pid));
+      }
+      etaHEN_log("[JB] OK: pid=%d tid=%s fully jailbroken",
+               static_cast<int>(target_pid), tid.c_str());
+    } else {
+      etaHEN_log("[JB] FAIL: privilege apply did not stick for pid=%d uid=%d",
+                static_cast<int>(target_pid), uid_after);
+    }
+
+    return clear_request(path);
+  }
+
+  int control_read_fd_ = -1;
+  int kq_ = -1;
+  pid_t syscore_pid_ = -1;
+  std::map<int, VnodeWatch> vnode_watches_;
+  std::map<std::string, int> path_to_fd_;
+  std::map<pid_t, std::string> pid_to_tid_;
+  std::map<std::string, TrackedApp> active_apps_;
+};
+
+bool set_nonblocking_close_on_exec(int fd) {
+  const int status_flags = fcntl(fd, F_GETFL, 0);
+  const int descriptor_flags = fcntl(fd, F_GETFD, 0);
+  return status_flags >= 0 && descriptor_flags >= 0 &&
+         fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) == 0 &&
+         fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0;
+}
+
+} // namespace
+
+
+void *fifo_thread(void *args) {
+  (void)args;
+  int control_pipe[2] = {-1, -1};
+  if (pipe(control_pipe) != 0 ||
+      !set_nonblocking_close_on_exec(control_pipe[0]) ||
+      !set_nonblocking_close_on_exec(control_pipe[1])) {
+    etaHEN_log("[JB] control pipe setup failed: %s", strerror(errno));
+    if (control_pipe[0] >= 0) {
+      close(control_pipe[0]);
+    }
+    if (control_pipe[1] >= 0) {
+      close(control_pipe[1]);
+    }
+    return nullptr;
+  }
+
+  pthread_mutex_lock(&jb_control_lock);
+  jb_control_write_fd = control_pipe[1];
+  pthread_mutex_unlock(&jb_control_lock);
+
+  etaHEN_log("[JB] worker started (SceSysCore lifecycle + sandbox vnode events)");
+  etaHEN_log("[JB] kernel symbols: ALLPROC=0x%lx ROOTVNODE=0x%lx",
+           static_cast<unsigned long>(KERNEL_ADDRESS_ALLPROC),
+           static_cast<unsigned long>(KERNEL_ADDRESS_ROOTVNODE));
+
+  {
+    JailbreakEventLoop loop(control_pipe[0]);
+    loop.run();
+  }
+
+  pthread_mutex_lock(&jb_control_lock);
+  if (jb_control_write_fd == control_pipe[1]) {
+    jb_control_write_fd = -1;
+  }
+  close(control_pipe[1]);
+  pthread_mutex_unlock(&jb_control_lock);
+  close(control_pipe[0]);
+
+  etaHEN_log("[JB] event listener worker stopped");
+  return nullptr;
+}
+
 void LoadSettings();
 extern bool is_800;
 bool set_fan_threshold(int THRESHOLDTEMP);
-bool cmd_enable_fps_new(int appid);
-void *fifo_and_dumper_thread(void *args) noexcept {
-  char *json_str = nullptr;
-  constexpr uint32_t MAX_TOKENS = 256;
-  json_t pool[MAX_TOKENS]{};
+void *recovery_and_dumper_thr(void *args) noexcept {
   std::string tid, sandbox_dir_base;
   int retries = 0;
-  bool fifo_found = false;
 
 #define MAX_RETIRES 5
   uint8_t* util_elf = nullptr;
@@ -572,52 +1352,48 @@ void *fifo_and_dumper_thread(void *args) noexcept {
   while (true) {
       std::string sandbox_dir;
       // restart the util services daemon if it crashes or exits
-      if (find_pid("etaHEN Utility") < 0 && retries < MAX_RETIRES) {
+      if (find_pid("etaHEN Utility") < 0 && retries != MAX_RETIRES) {
           if (retries == 0 || !util_elf) {
               notify(true, "etaHEN Utility is not running, restarting...");
               if (!Open_Utility_Elf("/data/etaHEN/daemons/util.elf", &util_elf)) {
-                  if (++retries >= MAX_RETIRES)
+                  if (++retries >= MAX_RETIRES){
                       notify(true, "Failed to open etaHEN Utility, please resend the payload or restart the console");
+                      free(util_elf), util_elf = nullptr;
+                      continue;
+                  }
                   continue;
               }
-          }
-
-          if (++retries >= MAX_RETIRES) {
-              notify(true, "etaHEN Utility services failed to restart, please resend the payload or restart the console");
-              free(util_elf);
-              continue;
           }
 
           if (elfldr_spawn("/", STDOUT_FILENO, util_elf, "etaHEN Utility Daemon") >= 0) {
               etaHEN_log("  Launched!");
               notify(true, "etaHEN Utility services successfully restarted");
+              free(util_elf), util_elf = nullptr;
               retries = 0;
           }
           else {
               etaHEN_log("failed to launch utility daemon, retry: %d", retries);
-          }
 
-          free(util_elf);
+              if (++retries >= MAX_RETIRES) {
+                  notify(true, "etaHEN Utility services failed to restart, please resend the payload or restart the console");
+                  free(util_elf), util_elf = nullptr;
+                  continue;
+              }
+          }
       }
 
     pthread_mutex_lock(&jb_lock);
 
-    if(global_conf.enable_fan_speed)
-       set_fan_threshold(global_conf.fan_threshold);
+    {
+       const hen::Settings fan_cfg = g_settings.snapshot();
+       if (fan_cfg.enable_fan_speed)
+          set_fan_threshold(fan_cfg.fan_threshold);
+    }
 
     int bappid;
     if (!Get_Running_App_TID(tid, bappid)) {
       pthread_mutex_unlock(&jb_lock);
       continue;
-    }
-
-
-    if( if_exists("/system_tmp/fps_enabled") && (tid.rfind("CUSA") != std::string::npos || tid.rfind("SCUS") != std::string::npos)){
-        // cmd_enable_fps(bappid);
-        if(is_800)
-          cmd_enable_fps_new(bappid);
-        else
-          cmd_enable_fps(bappid);
     }
 
     if (is_dumper_enabled) {
@@ -658,89 +1434,7 @@ void *fifo_and_dumper_thread(void *args) noexcept {
       }
       is_dumper_enabled = false;
     }
-    
-    if (!is_whitelisted_app(tid)) {
-      pthread_mutex_unlock(&jb_lock);
-      continue;
-    }
-    
-    sandbox_dir_base = "/mnt/sandbox/" + tid + "_";
-    fifo_found = false;
-    
-    // Try different suffixes (e.g., 000 to 50)
-    for (int i = 0; i <= 50; ++i) {
-      std::ostringstream oss;
-      oss << std::setw(3) << std::setfill('0') << i; // Generate suffix with leading zeros
-      sandbox_dir = sandbox_dir_base + oss.str() + "/download0/etahen_jailbreak";
 
-      if (if_exists(sandbox_dir.c_str())) {
-        // Found the directory
-        fifo_found = true;
-        break;
-      }
-    }
-
-    if (!fifo_found) {
-      // Log and unlock if no directory was found
-      pthread_mutex_unlock(&jb_lock);
-      continue;
-    }
-    
-    if (!GetFileContents(sandbox_dir.c_str(), &json_str)) {
-      etaHEN_log("Failed to get command from %s", sandbox_dir.c_str());
-      pthread_mutex_unlock(&jb_lock);
-      continue;
-    }
-    
-    etaHEN_log("\nfound. %s for %s", json_str, tid.c_str());
-    json_t const *my_json = json_create(json_str, pool, MAX_TOKENS);
-    if (my_json == NULL) {
-      puts("Error parsing JSON");
-      etaHEN_log("Error parsing JSON");
-      pthread_mutex_unlock(&jb_lock);
-      continue;
-    }
-
-    const char *PID = json_getPropertyValue(my_json, "PID");
-    if (!PID) {
-      etaHEN_log("PID is null");
-      notify(true, "Jailbreak failed, PID is null");
-      pthread_mutex_unlock(&jb_lock);
-      continue;
-    }
-
-    int reserved_value = atoi(PID);
-    etaHEN_log("reserved_value: %d", reserved_value);
-
-    int retries = 0;
-    // limit the hijackers scope
-    UniquePtr<Hijacker> spawned = nullptr;
-    do {
-      spawned = Hijacker::getHijacker(reserved_value);
-      if (!spawned) {
-        if (++retries > 30 || isProcessAlive(reserved_value)) {
-          notify(true, "Jailbreak failed, PID is invaild");
-          etaHEN_log("Jailbreak failed, PID is invaild");
-          break;
-        }
-      }
-      etaHEN_log("is null for PID %d", reserved_value);
-    } while (spawned == nullptr);
-
-    if (spawned) {
-      etaHEN_log("RIGHT Jailbreak command received: jailbreaking...");
-
-      if(global_conf.debug_app_jb_msg)
-          notify(true, "App (PID %i) has been granted a jailbreak", reserved_value);
-
-      spawned->jailbreak(true);
-	    spawned.release();
-    //  jailbreak_proc(reserved_value);
-      unlink(sandbox_dir.c_str());
-    }
-
-    free(json_str);
-    json_str = nullptr;
     pthread_mutex_unlock(&jb_lock);
   }
 

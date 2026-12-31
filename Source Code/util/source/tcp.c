@@ -17,6 +17,10 @@ along with this program; see the file COPYING. If not, see
 #include "log.h"
 #include "tcp.h"
 
+/* Logging helper provided by the util daemon; forward-declared the same way
+ * sibling C translation units (ftp.c, klog.c) do. */
+void etaHEN_log(const char *fmt, ...);
+
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>

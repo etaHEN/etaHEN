@@ -2,7 +2,7 @@
 #include <stddef.h>		   
 
 #include "kdlsym.h"
-#include "proc.h"
+#include <hen/proc.h>
 #include "util.h"
 
 
@@ -126,4 +126,23 @@ int strncmp(const char * s1, const char * s2, size_t n)
     } else {
         return (*(unsigned char *) s1 - *(unsigned char *) s2);
     }
+}
+
+extern uint64_t g_kernel_base;
+bool if_exists(const char * path){
+
+    auto printf = (void (*)(const char *fmt, ...)) kdlsym(KERNEL_SYM_PRINTF);
+    auto kernel_fopen = (void *(*)(const char*, unsigned int, unsigned int, int*)) kdlsym(KERNEL_SYM_SYS_FOPEN);
+
+    int error =  0;
+    void* file_ptr = 0;
+
+    printf("calling Fopen %s : %llx\n", path, kdlsym(KERNEL_SYM_SYS_FOPEN));
+    printf("fopen offset %llx\n", g_kernel_base-kdlsym(KERNEL_SYM_SYS_FOPEN));
+    if((file_ptr = kernel_fopen((char*)path, 0,0, &error)) == NULL || error != 0){
+        printf("Failed to open file %s, %p, %d\n", path, file_ptr, error);
+        return false;
+    }
+    printf("found %s, error %d\n", path, error);
+    return true;
 }

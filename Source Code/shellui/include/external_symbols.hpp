@@ -18,6 +18,7 @@ along with this program; see the file COPYING. If not, see
 #include <cstdint>
 #include <sys/types.h>
 #include "monodef.h"
+#include <ps5/net_ctl.h>
 
 #define SCE_OK 0
 struct AppMessage {
@@ -126,38 +127,6 @@ typedef struct
 #define SCE_NET_ETHER_ADDR_LEN	6
 #define SCE_NET_ETHER_ADDRSTRLEN	18
 
-typedef struct SceNetEtherAddr {
-	uint8_t data[SCE_NET_ETHER_ADDR_LEN];
-} SceNetEtherAddr;
-
-typedef void (*SceNetCtlCallback)(
-	int eventType,		/* SCE_NET_CTL_EVENT_TYPE_XXX */
-	void *arg
-	);
-
-typedef union SceNetCtlInfo {
-	uint32_t device;
-	SceNetEtherAddr ether_addr;
-	uint32_t mtu;
-	uint32_t link;
-	SceNetEtherAddr bssid;
-	char ssid[SCE_NET_CTL_SSID_LEN];
-	uint32_t wifi_security;
-	int32_t rssi_dbm;
-	uint8_t rssi_percentage;
-	uint8_t channel;
-	uint32_t ip_config;
-	char dhcp_hostname[SCE_NET_CTL_HOSTNAME_LEN];
-	char pppoe_auth_name[SCE_NET_CTL_AUTH_NAME_LEN];
-	char ip_address[SCE_NET_CTL_IPV4_ADDR_STR_LEN];
-	char netmask[SCE_NET_CTL_IPV4_ADDR_STR_LEN];
-	char default_route[SCE_NET_CTL_IPV4_ADDR_STR_LEN];
-	char primary_dns[SCE_NET_CTL_IPV4_ADDR_STR_LEN];
-	char secondary_dns[SCE_NET_CTL_IPV4_ADDR_STR_LEN];
-	uint32_t http_proxy_config;
-	char http_proxy_server[SCE_NET_CTL_HOSTNAME_LEN];
-	uint16_t http_proxy_port;
-} SceNetCtlInfo;
 
 // Token: 0x040002CA RID: 714
 #define SCE_NET_SHOW_BUFFER_SIZE 8192
@@ -167,6 +136,7 @@ typedef union SceNetCtlInfo {
 
 // Token: 0x040002CC RID: 716
 #define SCE_NET_ADDR_STR_SIZE 18
+
 
 // Token: 0x02000060 RID: 96
 typedef enum SceNetIfName
@@ -444,7 +414,6 @@ typedef struct SceNetIfList
     // Token: 0x0400033D RID: 829
     uint8_t reserved[52];
 } SceNetIfList;
-
 typedef struct
 {
     uint64_t pad0;

@@ -15,10 +15,11 @@ along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
 #pragma once
-#define PUBLIC_TEST 0
+#define PUBLIC_TEST 1
 #define PRE_RELEASE 0
-#define SHELL_DEBUG 0
-#define etaHEN_VERSION "2.5"
+#define SHELL_DEBUG 1
+#define SHELLUI_HOMEUI_TOP_NAV_PATCH 1
+#define etaHEN_VERSION "3.0 Beta"
 
 #define libSceKernelHandle 0x2001
 #define KERNEL_DLSYM(handle, sym) \
@@ -26,4 +27,3 @@ along with this program; see the file COPYING. If not, see
 
 
 typedef void* ScePthread;
-

@@ -1,5 +1,6 @@
 extern "C"
 {
+#include <hen/log.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -62,6 +63,41 @@ static constexpr uint32_t V1001 = 0x10010000;
 static constexpr uint32_t V1020 = 0x10200000;
 static constexpr uint32_t V1040 = 0x10400000;
 static constexpr uint32_t V1060 = 0x10600000;
+/*
+ * 11.x .. 14.x — allproc sourced from the kstuff-ng per-firmware offset tables
+ * (Fenix46/kstuff-ng-14.23 src/core/offsets, mirrored by ReSo72/kstuff-1440).
+ * The 11.x/12.x values match the pre-existing entries verbatim, confirming the
+ * same base; 13.x/14.x are added from the same tables.
+ *
+ * root_vnode()/security_flags()/qa_flags()/utoken_flags() are intentionally
+ * NOT provided for 11.x+: kstuff-ng does not publish them, and the only caller
+ * of root_vnode() (Hijacker::jailbreak) is unused — the active jailbreak path
+ * uses the SDK's firmware-agnostic kernel_get_root_vnode() instead.
+ */
+static constexpr uint32_t V1100 = 0x11000000;
+static constexpr uint32_t V1120 = 0x11200000;
+static constexpr uint32_t V1140 = 0x11400000;
+static constexpr uint32_t V1160 = 0x11600000;
+static constexpr uint32_t V1200 = 0x12000000;
+static constexpr uint32_t V1202 = 0x12020000;
+static constexpr uint32_t V1220 = 0x12200000;
+static constexpr uint32_t V1240 = 0x12400000;
+static constexpr uint32_t V1260 = 0x12600000;
+static constexpr uint32_t V1270 = 0x12700000;
+// 13.x
+static constexpr uint32_t V1300 = 0x13000000;
+static constexpr uint32_t V1320 = 0x13200000;
+static constexpr uint32_t V1340 = 0x13400000;
+static constexpr uint32_t V1342 = 0x13420000;
+static constexpr uint32_t V1360 = 0x13600000;
+// 14.x
+static constexpr uint32_t V1400 = 0x14000000;
+static constexpr uint32_t V1410 = 0x14100000;
+static constexpr uint32_t V1420 = 0x14200000;
+static constexpr uint32_t V1422 = 0x14220000;
+static constexpr uint32_t V1423 = 0x14230000;
+static constexpr uint32_t V1440 = 0x14400000;
+static constexpr uint32_t V1442 = 0x14420000;
 
 
 
@@ -119,8 +155,25 @@ namespace offsets {
             case V1000: case V1001: case V1020: case V1040: case V1060:
                 allprocOffset = 0x2765D70;
                 break;
+            case V1100: case V1120: case V1140: case V1160:
+                allprocOffset = 0x2875D70; /* kstuff 11_00..11_60 */
+                break;
+            case V1200: case V1202: case V1220: case V1240: case V1260:
+            case V1270:
+                allprocOffset = 0x2885E00; /* kstuff 12_00..12_70 */
+                break;
+            case V1300: case V1320:
+                allprocOffset = 0x28C5E00; /* kstuff 13_00..13_20 */
+                break;
+            case V1340: case V1342: case V1360:
+                allprocOffset = 0x28C9E80; /* kstuff 13_40..13_60 */
+                break;
+            case V1400: case V1410: case V1420: case V1422:
+            case V1423: case V1440: case V1442:
+                allprocOffset = 0x28D9EA0; /* kstuff 14_00..14_42 */
+                break;
             default:
-                printf("Unsupported firmware version: 0x%x\n", getSystemSwVersion() & VERSION_MASK);
+                LOG_WARN("Unsupported firmware version: 0x%x", getSystemSwVersion() & VERSION_MASK);
                 allprocOffset = -1;
                 break;
         }
@@ -157,7 +210,7 @@ namespace offsets {
             case V1000: case V1001: case V1020: case V1040: case V1060:
                 return 0x0D79064;
             default:
-                printf("Unsupported firmware version: 0x%x\n", getSystemSwVersion() & VERSION_MASK);
+                LOG_WARN("Unsupported firmware version: 0x%x", getSystemSwVersion() & VERSION_MASK);
                 return -1;
         }
     }
@@ -187,7 +240,7 @@ namespace offsets {
             case V1000: case V1001: case V1020: case V1040: case V1060:
                 return 0x0D79064 + 0x24;
             default:
-                printf("Unsupported firmware version: 0x%x\n", getSystemSwVersion() & VERSION_MASK);
+                LOG_WARN("Unsupported firmware version: 0x%x", getSystemSwVersion() & VERSION_MASK);
                 return -1;
         }
     }
@@ -217,7 +270,7 @@ namespace offsets {
             case V1000: case V1001: case V1020: case V1040: case V1060:
                 return 0x0D79064 + 0x8C;
             default:
-                printf("Unsupported firmware version: 0x%x\n", getSystemSwVersion() & VERSION_MASK);
+                LOG_WARN("Unsupported firmware version: 0x%x", getSystemSwVersion() & VERSION_MASK);
                 return -1;
         }
     }
@@ -251,7 +304,7 @@ namespace offsets {
             case V1000: case V1001: case V1020: case V1040: case V1060:
                 return 0x2FA3510;
             default:
-                printf("Unsupported firmware version: 0x%x\n", getSystemSwVersion() & VERSION_MASK);
+                LOG_WARN("Unsupported firmware version: 0x%x", getSystemSwVersion() & VERSION_MASK);
                 return -1;
         }
     }

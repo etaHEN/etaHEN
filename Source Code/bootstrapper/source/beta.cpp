@@ -28,7 +28,9 @@ along with this program; see the file COPYING. If not, see
 #define BUFFER_SIZE 1024
 #define PREFIX "etaHEN Console Code: "
 
-extern "C" void notify(const char *text, ...);
+/* The bootstrapper's notification helper is bootstrap_notify() (bootstrap_notify.c);
+ * the legacy bare notify() is not defined in this module. */
+extern "C" void bootstrap_notify(const char *text, ...);
 
 // Function to decrypt data using XOR encryption
 void decrypt_xor(char *data, size_t data_len, const char *key, size_t key_len) {
@@ -100,7 +102,7 @@ bool GetDecryptedConsoleCode(char* encrypted_codee) {
     }
 
     if (!read_and_decrypt_code(fd, encrypted_codee, 255)) {
-        notify("Failed to read and decrypt console code");
+        bootstrap_notify("Failed to read and decrypt console code");
         return false;
     }
 

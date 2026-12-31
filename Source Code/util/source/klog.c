@@ -14,185 +14,156 @@ You should have received a copy of the GNU General Public License
 along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
-#include "common_utils.h"
-#include "log.h"
-#include "tcp.h"
+/* Streams /dev/klog to one TCP client at a time. Every wait has a short
+ * timeout, so stopping never depends on waking a blocked thread. */
 
+#include "klog_server.h"
+
+#include <hen/platform.h>
+
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <ps5/payload.h>
 #include <pthread.h>
-#include <signal.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdlib.h>
-#include <sys/ioctl.h>
-#include <sys/signal.h>
+#include <stdatomic.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-#define KLOG_PORT 9081
-#define KLOG_BUF_SIZE 256
-extern char ip_address[];
-pthread_t klog_thread;
-bool klog_started = false;
+#ifndef KLOG_DEVICE
+#define KLOG_DEVICE "/dev/klog"
+#endif
+#define KLOG_WAIT_MS 500
 
-int sceNetSocketAbort(int s, int flags);
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_thread;
+static bool g_started = false; /* guarded by g_lock */
+static atomic_bool g_stop = false;
+static int g_listener = -1;
 
-void etaHEN_log(const char *fmt, ...);
-static int klog_get_available_size(int fd) {
-  int res = 0;
-  const int err = ioctl(fd, FIONREAD, &res);
-  if (err == -1) {
-    etaHEN_log("klog ioctl FIONREAD failed %s", strerror(errno));
-    return 0;
+static bool send_all(int client, const char *data, size_t size) {
+  while (size > 0) {
+    const ssize_t n = send(client, data, size, MSG_NOSIGNAL);
+    if (n <= 0)
+      return false;
+    data += n;
+    size -= (size_t)n;
   }
-  return res;
+  return true;
 }
 
-static volatile int shutdown_flag = 0;
-static pthread_mutex_t shutdown_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-int send_klog(tcp_socket_t *restrict sock) {
-  static char klogbuf[KLOG_BUF_SIZE];
-  int fd = open("/dev/klog", O_NONBLOCK, 0);
-  if (fd == -1) {
-    etaHEN_log("send_klog open /dev/klog failed %s", strerror(errno));
-    return -1;
+/* Do not log per message here: our own log lines also end up in klog. */
+static void serve_client(int client) {
+  const int device = open(KLOG_DEVICE, O_RDONLY | O_NONBLOCK);
+  if (device < 0) {
+    static const char kMessage[] =
+        "etaHEN: the kernel log is in use by another program\n";
+    LOG_ERROR("klog: cannot open %s: %s", KLOG_DEVICE, strerror(errno));
+    (void)send_all(client, kMessage, sizeof(kMessage) - 1);
+    return;
   }
-  while (true) {
-    pthread_mutex_lock(&shutdown_mutex);
-    if (shutdown_flag) {
-      pthread_mutex_unlock(&shutdown_mutex);
+
+  char buffer[4096];
+  while (!atomic_load(&g_stop)) {
+    struct pollfd fds[2] = {{.fd = device, .events = POLLIN},
+                            {.fd = client, .events = POLLIN}};
+    const int ready = poll(fds, 2, KLOG_WAIT_MS);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
       break;
     }
-    pthread_mutex_unlock(&shutdown_mutex);
+    if (ready == 0)
+      continue;
 
-    struct pollfd readfds[] = {
-        {.fd = fd, .events = POLLRDNORM, .revents = 0},
-        {.fd = sock->fd, .events = POLLHUP, .revents = 0}};
-    int res = poll(readfds, sizeof(readfds) / sizeof(struct pollfd), INFTIM);
-    if (res == -1 || res == 0) {
-      // error occured
-      etaHEN_log("send_klog poll failed %s", strerror(errno));
-      close(fd);
-      return -1;
-    }
-
-    if (readfds[1].revents & POLLHUP) {
-      etaHEN_log("send_klog readfds[1].revents & POLLHUP: %d",
-                 readfds[1].revents);
-      // connection was closed
-      close(fd);
-      return 0;
-    }
-
-    size_t n = klog_get_available_size(fd);
-    ssize_t nread =
-        read(fd, klogbuf, (n >= sizeof(klogbuf)) ? sizeof(klogbuf) : n);
-    if (nread == -1) {
-      // error occured
-      etaHEN_log("send_klog read failed %s", strerror(errno));
-      close(fd);
-      return -1;
-    }
-    if (tcp_write(sock, klogbuf, nread)) {
-      etaHEN_log("send_klog tcp_write failed %s", strerror(errno));
-      close(fd);
-      return 0;
-    }
-  }
-  close(fd);
-  return 0;
-}
-tcp_socket_t sock;
-extern atomic_bool rest_mode_action;
-void *klog(void *args) {
-  (void)args;
-  klog_started = true;
-  for (int done = 0; done == 0;) {
-    pthread_mutex_lock(&shutdown_mutex);
-    if (shutdown_flag) {
-      pthread_mutex_unlock(&shutdown_mutex);
-      break;
-    }
-    pthread_mutex_unlock(&shutdown_mutex);
-
-    const int err = tcp_accept(&sock);
-    if (err) {
-      if (err == REST_MODE_ERR || rest_mode_action || errno == REST_MODE_ERR) {
-        etaHEN_log("rest mode error");
+    if (fds[1].revents) {
+      /* Input is ignored; an empty read means the client has gone. */
+      char ignored[64];
+      if (recv(client, ignored, sizeof(ignored), 0) <= 0)
         break;
-      }
-      notify(true, "Failed to start klog server\ntcp_accept failed %s",
-             strerror(errno));
-      break;
     }
-    done = send_klog(&sock);
+    if (fds[0].revents) {
+      const ssize_t n = read(device, buffer, sizeof(buffer));
+      if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        continue;
+      if (n <= 0 || !send_all(client, buffer, (size_t)n))
+        break;
+    }
   }
-  if (tcp_close_connection(&sock)) {
-    etaHEN_log("tcp_close_connection failed %s", strerror(errno));
-    notify(true, "Failed to start klog server\ntcp_close_connection failed %s",
-           strerror(errno));
+  close(device);
+}
+
+static void *klog_main(void *arg) {
+  (void)arg;
+  while (!atomic_load(&g_stop)) {
+    struct pollfd fd = {.fd = g_listener, .events = POLLIN};
+    const int ready = poll(&fd, 1, KLOG_WAIT_MS);
+    if (ready == 0 || (ready < 0 && errno == EINTR))
+      continue;
+    if (ready < 0)
+      break;
+
+    const int client = accept(g_listener, NULL, NULL);
+    if (client < 0) {
+      usleep(KLOG_WAIT_MS * 1000);
+      continue;
+    }
+    /* A client that stops reading must not block shutdown. */
+    const struct timeval timeout = {.tv_sec = 2};
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    serve_client(client);
+    close(client);
   }
-  tcp_close(&sock);
-  klog_started = false;
   return NULL;
 }
 
-void shutdown_klog(void) {
-  if (!klog_started) {
-    etaHEN_log("klog not started");
-    return;
-  }
-  pthread_mutex_lock(&shutdown_mutex);
-  shutdown_flag = 1;
-  pthread_mutex_unlock(&shutdown_mutex);
-
-  // Wake up the klog thread if it's blocked on a poll call
-  int new_sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (new_sock != -1) {
-    struct sockaddr_in addr = {.sin_family = AF_INET,
-                               .sin_port = htons(KLOG_PORT),
-                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    connect(new_sock, (struct sockaddr *)&addr, sizeof(addr));
-    close(new_sock);
-  }
-  sceNetSocketAbort(sock.fd, 0);
-  pthread_join(klog_thread, NULL);
-  klog_started = false;
-}
-
-bool if_exists(const char *path)
-{
-	struct stat buffer;
-	return stat(path, &buffer) == 0;
-}
-
-bool sceKernelIsTestKit() {
-  //printf("PSID (%s) Not whitelisted\n", psid_buf);
-  return if_exists("/system/priv/lib/libSceDeci5Ttyp.sprx");
-}
-
-bool start_klog(void) {
-  if (klog_started || sceKernelIsTestKit()) {
-    etaHEN_log("klog already started");
+bool klog_server_start(uint16_t port) {
+  pthread_mutex_lock(&g_lock);
+  if (g_started) {
+    pthread_mutex_unlock(&g_lock);
     return true;
   }
-  pthread_mutex_lock(&shutdown_mutex);
-  shutdown_flag = 0;
-  pthread_mutex_unlock(&shutdown_mutex);
 
-  if (tcp_init(&sock, 1, KLOG_PORT)) {
-    etaHEN_log("tcp_init failed");
-    return false;
+  bool ok = false;
+  const int listener = socket(AF_INET, SOCK_STREAM, 0);
+  if (listener >= 0) {
+    const int on = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+        listen(listener, 1) == 0) {
+      g_listener = listener;
+      atomic_store(&g_stop, false);
+      ok = pthread_create(&g_thread, NULL, klog_main, NULL) == 0;
+    }
+    if (!ok) {
+      LOG_ERROR("klog: cannot listen on TCP %u: %s", (unsigned)port,
+                strerror(errno));
+      close(listener);
+      g_listener = -1;
+    }
   }
+  g_started = ok;
+  pthread_mutex_unlock(&g_lock);
+  if (ok)
+    LOG_INFO("klog server started on TCP %u", (unsigned)port);
+  return ok;
+}
 
-  if (pthread_create(&klog_thread, NULL, klog, NULL) != 0) {
-    etaHEN_log("Failed to create klog thread");
+void klog_server_stop(void) {
+  pthread_mutex_lock(&g_lock);
+  if (g_started) {
+    atomic_store(&g_stop, true);
+    pthread_join(g_thread, NULL);
+    close(g_listener);
+    g_listener = -1;
+    g_started = false;
   }
-  pthread_detach(klog_thread);
-
-  return true;
+  pthread_mutex_unlock(&g_lock);
 }

@@ -76,7 +76,8 @@ static int UtilDaemonSocket = -1;
 class IPC_Client {
 private:
 public:
-  bool util_daemon = false;
+  explicit IPC_Client(bool is_util_daemon) : util_daemon(is_util_daemon) {}
+  const bool util_daemon;
 
   // Socket Management
   int OpenConnection(const char *path) {
@@ -255,10 +256,11 @@ public:
 
   // Static method to access the instance
   static IPC_Client &getInstance(bool is_util_daemon) {
-    static IPC_Client
-        instance; // Lazy-loaded instance, guaranteed to be destroyed
-    instance.util_daemon = is_util_daemon;
-    return instance;
+    // One object per daemon. Hooks and background threads use both at once, so
+    // a shared object would send commands to whichever was asked for last.
+    static IPC_Client crit(false);
+    static IPC_Client util(true);
+    return is_util_daemon ? util : crit;
   }
 
   int GetDaemonPid() {
@@ -288,8 +290,8 @@ public:
   }
 
   IPC_Ret DownloadTheStore() {
-    if (util_daemon) {
-      shellui_log("This IPC command is ONLY in the main daemon");
+    if (!util_daemon) {
+      shellui_log("This IPC command is ONLY in the util daemon");
       return IPC_Ret::INVALID;
     }
     std::string ipc_msg;
@@ -299,6 +301,21 @@ public:
     }
 
     return IPC_Ret::NO_ERROR;
+  }
+
+  IPC_Ret SubmitProblem(const std::string &message) {
+      nlohmann::json j;
+      j["message"] = message;
+      std::string ipc_msg;
+      // replace: the default throws on text that is not valid UTF-8
+      const std::string json =
+          j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+      if (!IPCSendCommand(BREW_UTIL_SUBMIT_PROBLEM, ipc_msg, json)) {
+          shellui_log("Failed to BREW_UTIL_SUBMIT_PROBLEM");
+          return IPC_Ret::OPERATION_FAILED;
+      }
+
+      return IPC_Ret::NO_ERROR;
   }
 
   IPC_Ret DownloadKstuff() {
@@ -342,16 +359,16 @@ public:
     return IPC_Ret::NO_ERROR;
   }
 
-  IPC_Ret LaunchPlugin(std::string plugin_path, std::string tid) {
+  IPC_Ret LaunchPayload(std::string payload_path, std::string tid) {
     if (!util_daemon) {
       shellui_log("This IPC command is NOT in the main daemon");
       return IPC_Ret::INVALID;
     }
     std::string ipc_msg;
-    std::string json = "{\"plugin_path\": \"" + plugin_path +
+    std::string json = "{\"payload_path\": \"" + payload_path +
                        "\", \"title_id\": \"" + tid + "\"}";
-    if (!IPCSendCommand(BREW_UTIL_LAUNCH_PLUGIN, ipc_msg, json)) {
-      shellui_log("Failed to launch plugin");
+    if (!IPCSendCommand(BREW_UTIL_LAUNCH_PAYLOAD, ipc_msg, json)) {
+      shellui_log("Failed to launch payload");
       return IPC_Ret::OPERATION_FAILED;
     }
 
@@ -405,7 +422,7 @@ public:
   }
 
   bool ToggleGameCheat(int pid, const std::string &tid, int cheat_index,
-                       std::string &cheat_enabled) {
+                       std::string &cheat_enabled, const std::string &version = "") {
     if (!util_daemon) {
       shellui_log("This IPC command is NOT in the main daemon");
       return false;
@@ -414,7 +431,7 @@ public:
     std::string ipc_msg;
     std::string json = R"({"tid": ")" + tid + R"(", "cheat_id" : )" +
                        std::to_string(cheat_index) + R"(, "pid" : )" +
-                       std::to_string(pid) + "}";
+                       std::to_string(pid) + R"(, "version": ")" + version + R"(")";
 
     if (!IPCSendCommand(BREW_UTIL_TOGGLE_CHEAT, cheat_enabled, json)) {
       shellui_log("Failed to enable cheats for %s", tid.c_str());
@@ -422,18 +439,6 @@ public:
     }
 
     return true;
-  }
-
-  void SendRestModeAction() {
-    if (!util_daemon) {
-      shellui_log("This IPC command is NOT in the main daemon");
-      return;
-    }
-    std::string ipc_msg;
-    std::string json;
-    if (!IPCSendCommand(BREW_UTIL_SHELLUI_ON_STANDBY, ipc_msg, json)) {
-      shellui_log("Failed to launch plugin");
-    }
   }
 
   bool IsTestKit() {
@@ -605,6 +610,17 @@ bool GetGamesList(bool cheats_activated_shortcut, std::string &games_list) {
           return false;
       }
       return true;
+  }
+
+  void Launch_Linux() {
+      if (util_daemon) {
+          shellui_log("This IPC command is in the util daemon");
+          return;
+      }
+      std::string ipc_msg;
+      if (!IPCSendCommand(BREW_UTIL_LAUNCH_LINUX, ipc_msg)) {
+          shellui_log("Failed to launch Linux");
+      }
   }
 }; // namespace IPC
 

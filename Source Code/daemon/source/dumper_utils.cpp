@@ -35,6 +35,7 @@ along with this program; see the file COPYING. If not, see
 
 extern "C"{
      #include "../../libSelfDecryptor/include/SelfDecryptor.h"
+#include "self_elf.h"
      int decrypt_game_dir(const char *source, const char *dest);
 }
 long totalSize = 0;
@@ -100,74 +101,10 @@ bool rmtree(const char *path)
     return true;
 }
 
-uint64_t calculateTotalSize(const char *path)
-{
-    long totalSize = 0;
-    DIR *dir = opendir(path);
-    struct dirent *entry;
-    char fullPath[1024];
 
-    if (dir == NULL)
-    {
-        notify(false, "calculateTotalSize failed for %s", path);
-        return 0;
-    }
+/* 'sizes'/'exbibytes'/DIM were only used by calculateSize(), which now lives in
+ * file_copy_utils.cpp; removed here to avoid unused-variable -Werror. */
 
-    while ((entry = readdir(dir)) != NULL)
-    {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
-        {
-            continue;
-        }
-
-        snprintf(fullPath, sizeof(fullPath), "%s/%s", path, entry->d_name);
-        struct stat st;
-        if (stat(fullPath, &st) == 0)
-        {
-            if (S_ISDIR(st.st_mode))
-            {
-                totalSize += calculateTotalSize(fullPath);
-            }
-            else if (S_ISREG(st.st_mode))
-            {
-                totalSize += st.st_size;
-            }
-        }
-    }
-
-    closedir(dir);
-    return totalSize;
-}
-
-static const char *sizes[] = {"EiB", "PiB", "TiB", "GiB", "MiB", "KiB", "B"};
-static const uint64_t exbibytes = 1024ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
-
-#define DIM(x) (sizeof(x) / sizeof(x[0]))
-
-void calculateSize(uint64_t size, char *result)
-{
-    uint64_t multiplier = exbibytes;
-    int i;
-
-    for (i = 0; i < DIM(sizes); i++, multiplier /= 1024)
-    {
-        if (size < multiplier)
-        {
-            continue;
-        }
-        if (size % multiplier == 0)
-        {
-            sprintf(result, "%lu %s", size / multiplier, sizes[i]);
-        }
-        else
-        {
-            sprintf(result, "%.1f %s", (float)size / multiplier, sizes[i]);
-        }
-
-        return;
-    }
-    strcpy(result, "0");
-}
 
 
 bool copyFile(const char *source, const char *destination, bool for_dumper)
@@ -206,54 +143,6 @@ bool copyFile(const char *source, const char *destination, bool for_dumper)
     return true;
 }
 
-bool copyRecursive(const char *source, const char *destination)
-{
-
-    struct dirent *entry;
-    char srcPath[1024];
-    char destPath[1024];
-
-    DIR *dir = opendir(source);
-    if (dir == NULL)
-    {
-        notify(false, "copyRecursive failed for %s", source);
-        return false;
-    }
-
-    mkdir(destination, 0777);
-
-    while ((entry = readdir(dir)) != NULL)
-    {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
-        {
-            continue;
-        }
-
-        snprintf(srcPath, sizeof(srcPath), "%s/%s", source, entry->d_name);
-        snprintf(destPath, sizeof(destPath), "%s/%s", destination, entry->d_name);
-
-        struct stat st;
-        if (stat(srcPath, &st) == 0)
-        {
-            if (S_ISDIR(st.st_mode))
-            {
-                copyRecursive(srcPath, destPath);
-            }
-            else if (S_ISREG(st.st_mode))
-            {
-                if (!copyFile(srcPath, destPath, true))
-                {
-                    notify(false, "copyRecursive failed for %s", srcPath);
-                    return false;
-                }
-            }
-        }
-    }
-
-    closedir(dir);
-
-    return true;
-}
 
 int decrypt_self(const char* path, const char* out_path) {
     int self_fd;
@@ -406,14 +295,9 @@ bool ends_with(const std::string& str, const std::string& suffix) {
 #define SELF_ORBIS_MAGIC        0x1D3D154F
 bool decrypt_dir(const std::string& inputPath, const std::string& outputPath) {
 
-    OrbisKernelSwVersion sys_ver;
-    sceKernelGetProsperoSystemSwVersion(&sys_ver);
-    bool alt_method = (sys_ver.version > 0x3000000);
-
-    if (alt_method) {
-        etaHEN_log("decrypt_self: using alt method");
-        return decrypt_all(inputPath.c_str(), outputPath.c_str()) == 0;
-    }
+    /* libSelfDecryptor (decrypt_all) was removed from etaHEN; the local
+     * decrypt_self() path below is used for all firmwares (see the note in
+     * source/CMakeLists.txt). */
     DIR* dir = opendir(inputPath.c_str());
     if (!dir){
 		etaHEN_log("Failed to open directory %s", inputPath.c_str());

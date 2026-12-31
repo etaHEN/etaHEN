@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
-#include "mempack.h"
 
 #define CONSOLE_ENABLE 1
 
@@ -54,21 +53,6 @@ typedef struct OrbisUserServiceInitializeParams {
 #define SCE_KERNEL_MAX_MAP_ALIGNMENT		31
 #define	ORBIS_KERNEL_PROT_CPU_WRITE	ORBIS_KERNEL_PROT_CPU_RW
 typedef uint64_t OrbisKernelEqueue;
-struct APP
-{	
-	int videoOutHandle;
-	struct Mempack ram;
-	struct Mempack onion;
-	struct Mempack garlic;
-	OrbisKernelEqueue sync_equeue;
-	
-	int renderW;
-	int renderH;
-	
-	#define NUM_SWAP_IMAGES 2
-	int currBuff;
-	void* surfaceAddr[NUM_SWAP_IMAGES];
-};
 
 struct SceVideoOutBufferAttribute2 {
 	int32_t _reserved0;

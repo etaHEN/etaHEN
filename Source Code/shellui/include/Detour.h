@@ -16,22 +16,60 @@ along with this program; see the file COPYING. If not, see
 
 #pragma once
 extern "C" {
-#include "ucred.h"
+#include <hen/ucred.h>
 #include "external_symbols.hpp"
-#include "../lib/libmprotect.h"
+#include "../include/ps5/libmprotect.h"
 #include <cstdint>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include "ps5/mdbg.h"
 }
+#include "DetourExtra.hpp"
 
 #define HOOK_LENGTH 14
-#define SYS_jitshm_create   0x215
-#define SYS_jitshm_alias    0x216
 
 
-void  PatchInJump(uint64_t address, void* destination);
-void* DetourFunction(uint64_t address, void* destination);
-void  WriteMemory(uint64_t address, void* buffer, int length);
-int JITAlloc(size_t size, void** executableAddress, void** writableAddress); 
+/*
+ * Two-phase detour handle. Prepare builds the trampoline and immutable patch
+ * plan; Commit is the only operation that mutates the target function.
+ */
+struct DetourHandle {
+  uint64_t target = 0;
+  void *destination = nullptr;
+  void *trampoline = nullptr;
+  size_t trampoline_capacity = 0;
+  size_t stolen_size = 0;
+  size_t emitted_size = 0;
+  hen_x64_atomic_patch patch{};
+  bool prepared = false;
+  bool committed = false;
+};
+
+bool PrepareDetour(uint64_t address, void *destination, DetourHandle *handle);
+bool CommitDetour(DetourHandle *handle);
+void AbortDetour(DetourHandle *handle);
+/* Puts every hooked function back as it was. Returns how many were restored. */
+size_t RemoveAllDetours(size_t *installed);
+bool InstallDetour(uint64_t address, void *destination,
+                   void **original_storage);
+
+/*
+ * Installs a hook whose replacement calls the original. The trampoline is
+ * stored in `original` before the hook goes live, so a thread that enters the
+ * hook immediately never sees a null original. `original` is null on failure.
+ */
+template <typename Fn>
+bool InstallHook(Fn *&original, uint64_t address, void *destination) {
+  if (InstallDetour(address, destination,
+                    reinterpret_cast<void **>(&original))) {
+    return true;
+  }
+  original = nullptr;
+  return false;
+}
+
+/* Compatibility API for hooks that never call an original function. */
+void PatchInJump(uint64_t address, void *destination);
+void *DetourFunction(uint64_t address, void *destination);
+void WriteMemory(uint64_t address, void *buffer, int length);

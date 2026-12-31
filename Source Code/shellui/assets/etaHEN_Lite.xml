@@ -15,10 +15,9 @@
       <list_item id="id_start_opt_1" title="Home Menu" value="1"/>
       <list_item id="id_start_opt_2" title="Settings" value="2"/>
       <list_item id="id_start_opt_3" title="etaHEN Toolbox" value="3"/>
-      <list_item id="id_start_opt_4" title="Itemzflow (if installed)" value="4"/>
     </list>
 
-    <toggle_switch id="id_toolbox_auto_start" title="etaHEN Toolbox on Startup" second_title="Toggle toolbox Startup" confirm="If disabled you will have to either re-add the toolbox or change the Startup setting via Itemzflow's settings menu manually, this will NOT disable any auto start plugins" value="0"/>
+    <toggle_switch id="id_toolbox_auto_start" title="etaHEN Toolbox on Startup" second_title="Toggle toolbox Startup" confirm="If you turn this off, the Toolbox is gone after the next reboot. To get it back, put an empty file named enable_toolbox on a USB drive and load etaHEN with it inserted, or set load_toolbox=true in /data/etaHEN/config.ini." value="0"/>
 
         <!-- Credtis -->
     <setting_list id="id_etahen_credit_options" title="About"  second_title="etaHEN Credits, Ko-fi Supporters, and more" style="center" >
@@ -27,15 +26,21 @@
       <label id="id_method_info" title="★ Donation Methods" style="center"/>
       <label id="id_method_div" title="" style="center"/>
       <label id="id_method_1" title="- GitHub Sponsors  | https://github.com/sponsors/LightningMods" style="center"/>
+      <label id="id_donate_scan" title="Scan a code with your phone, then check that the address matches" style="center"/>
+      <button id="id_donate_btc" title="Bitcoin (BTC)" second_title="bc1q79fvxu3xvdva4qtz2lggffj7zalez98xaldmm5" icon="//user//data//etaHEN//assets//icon_xml_qr_btc.png"/>
+      <button id="id_donate_eth" title="Ethereum (ETH)" second_title="0xabC881d1A76B30791427a8087bb640df771D3B05" icon="//user//data//etaHEN//assets//icon_xml_qr_eth.png"/>
+      <button id="id_donate_tron" title="TRON" second_title="TJFwHsZ728i6cwLzN1NPLL49Nvh1YtzBwj" icon="//user//data//etaHEN//assets//icon_xml_qr_tron.png"/>
+      <button id="id_donate_sol" title="Solana (SOL)" second_title="BW23uTqh742SX7pqa4cprZpBC5bdZ5Xzg8bbgG1nsmF7" icon="//user//data//etaHEN//assets//icon_xml_qr_sol.png"/>
       </setting_list>
 
       <setting_list id="id_etahen_credits" title="etaHEN Credits" second_title="Credits and Supporters">
-      <label id="id_etahen_creds_display" title="★ etaHEN Beta 2.5" style="center"/>
+      <label id="id_etahen_creds_display" title="★ etaHEN 3.0 Beta" style="center"/>
       <label id="id_lead_devs" title="★ Lead Developer(s) ★" style="center"/>
       <label id="id_lead_devs_2" title="- LM (X @LightningMods_, GitHub @LightningMods, Discord @lm_dev)" style="center"/>
+      <label id="id_lead_devs_3" title="- SkidGFX" style="center"/>
       <label id="id_ddkdkd" title="★ etaHEN Contributors ★" style="center"/>
       <label id="id_major_line" title="Specter - Byepervisor          astrelsky          ChendoChap       sleirsgoevy - Kstuff" style="center"/>
-      <label id="id_major_line_3" title="John tornblom - elfldr, etc" style="center"/>
+      <label id="id_major_line_3" title="ItsJokerZz - App Plugins    麒麟Kylin      John tornblom - elfldr, etc" style="center"/>
       <label id="id_99877777" title="For more info, updates or issues visit the GitHub Repo" style="center"/>
       <label id="id_99555557" title="https://github.com/LightningMods/etaHEN" style="center"/>
       <label id="id_8585858" title="Special Thanks to all the Ko-fi Supporters including the following:" style="center"/>
@@ -55,12 +60,12 @@
         <label id="id_project_1" title="PS5 Payload Dev SDK - https://github.com/ps5-payload-dev/sdk" style="center"/>
         <label id="id_project_2" title="PS5 Payload Dev elfldr - https://github.com/ps5-payload-dev/elfldr" style="center"/>
         <label id="id_project_3" title="PS5 Dev Byepervisor - https://github.com/PS5Dev/Byepervisor" style="center"/>
-        <label id="id_project_4" title="Kstuff by sleirsgoevy - https://github.com/etaHEN/kstuff" style="center"/>
+        <label id="id_project_4" title="Kstuff by sleirsgoevy, EchoStretch, Pharaoh2k - https://github.com/EchoStretch/kstuff" style="center"/>
         <label id="id_project_5" title="7-Zip LZMA - https://www.7-zip.org/sdk.html" style="center"/>
         <label id="id_project_6" title="Libhijacker by astrelsky - https://github.com/astrelsky/libhijacker" style="center"/>
         <label id="id_project_7" title="Tiny-json - https://github.com/rafagafe/tiny-json" style="center"/>
         <label id="id_project_8" title="PS5-SELF-Decrypter by Specter - https://github.com/Cryptogenic/PS5-SELF-Decrypter" style="center"/>
-        <label id="id_project_9" title="PS5Debug by CTN - https://github.com/GoldHEN/ps5debug" style="center"/>
+        <label id="id_project_9" title="PS5Debug-ng - https://github.com/OpenSourcereR-dev/ps5debug-NG" style="center"/>
         <label id="id_project_10" title="LibNineS - https://github.com/buzzer-re/NineS" style="center"/>
         <label id="id_project_11" title="Libmicrohttpd - https://www.gnu.org/software/libmicrohttpd/" style="center"/>
      </setting_list>
